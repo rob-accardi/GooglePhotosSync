@@ -3,9 +3,8 @@ __pycache__/
 *.pyc
 .venv/
 
-# Local data - never commit
+# Local data - never commit (the data folder has its own .gitignore)
 *.db
 *.sqlite
 *.sqlite3
-browser-profile/
 .env

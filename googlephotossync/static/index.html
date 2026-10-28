@@ -1,0 +1,285 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GooglePhotosSync</title>
+<style>
+  :root {
+    --bg: #ffffff; --fg: #1f2328; --muted: #656d76; --border: #d0d7de;
+    --accent: #0969da; --ok: #1a7f37; --bad: #cf222e; --row: #f6f8fa;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0d1117; --fg: #e6edf3; --muted: #8d96a0; --border: #30363d;
+      --accent: #4493f8; --ok: #3fb950; --bad: #f85149; --row: #161b22;
+    }
+  }
+  body { background: var(--bg); color: var(--fg); font: 15px/1.5 system-ui, sans-serif; margin: 0; padding: 24px 16px; }
+  main { max-width: 900px; margin: 0 auto; }
+  h1 { font-size: 22px; margin: 0 0 4px; }
+  h2 { font-size: 17px; margin: 28px 0 8px; }
+  p.hint { color: var(--muted); margin: 0 0 12px; }
+  table { width: 100%; border-collapse: collapse; }
+  th, td { text-align: left; padding: 8px; border-bottom: 1px solid var(--border); vertical-align: top; }
+  tr.selected td { background: var(--row); }
+  .ok { color: var(--ok); } .bad { color: var(--bad); } .muted { color: var(--muted); }
+  button { font: inherit; padding: 4px 10px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg); color: var(--fg); cursor: pointer; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button:disabled { opacity: .5; cursor: default; }
+  input { font: inherit; padding: 4px 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg); color: var(--fg); }
+  #message { margin-top: 12px; min-height: 1.5em; }
+  .actions { display: flex; gap: 6px; flex-wrap: wrap; }
+  @media (max-width: 600px) { .hide-small { display: none; } }
+</style>
+</head>
+<body>
+<main>
+  <h1>GooglePhotosSync</h1>
+
+  <h2>Chrome profiles</h2>
+  <p class="hint">Each profile keeps its own Google login. The selected profile is used to read Google Photos.</p>
+  <table>
+    <thead><tr><th>Profile</th><th>Google account</th><th class="hide-small">Last checked</th><th></th></tr></thead>
+    <tbody id="profiles"><tr><td colspan="4" class="muted">Loading...</td></tr></tbody>
+  </table>
+
+  <h2>Add profile</h2>
+  <p class="hint">A Chrome window will open. Log in to Google there. Once Google Photos loads, the window closes by itself.
+    If Chrome offers to sign in to Chrome or turn on sync, skip it.</p>
+  <form id="add-form">
+    <input id="new-name" placeholder="Profile name, e.g. personal" required pattern="[A-Za-z0-9_\-]{1,40}">
+    <button class="primary" type="submit">Add profile</button>
+  </form>
+  <div id="message"></div>
+
+  <h2>Google Photos library</h2>
+  <p class="hint"><b>Full scrape</b> reads every item in the selected profile's library into the database,
+    500 items at a time, pausing 2-3 seconds before each request.
+    <b>Get changes</b> reads only items added, changed or trashed since the last full scrape or "get changes"
+    (it needs one full scrape first). It doesn't pick up favorite or archive changes; a full scrape does.</p>
+  <div class="actions">
+    <button class="primary" id="full-btn">Full scrape</button>
+    <button class="primary" id="changes-btn">Get changes</button>
+    <button id="stop-btn" hidden>Stop</button>
+  </div>
+  <div id="scrape-status"></div>
+</main>
+
+<script>
+const tbody = document.getElementById("profiles");
+const message = document.getElementById("message");
+let pollTimer = null;
+
+async function api(method, url, body) {
+  const res = await fetch(url, {
+    method,
+    headers: body ? { "Content-Type": "application/json" } : {},
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  if (!res.ok) {
+    const data = await res.json().catch(() => ({}));
+    throw new Error(data.detail || res.statusText);
+  }
+  return res.json();
+}
+
+function showMessage(text, isError) {
+  message.textContent = text || "";
+  message.className = isError ? "bad" : "muted";
+}
+
+function statusCell(p) {
+  if (p.busy === "login") return '<span class="muted">Log in in the Chrome window.</span>';
+  if (p.busy === "checking") return '<span class="muted">Checking login...</span>';
+  if (p.busy === "testing") return '<span class="muted">Running test in Chrome...</span>';
+  if (p.busy === "scraping") return '<span class="muted">Scraping library...</span>';
+  if (p.busy === "getting changes") return '<span class="muted">Getting changes...</span>';
+  const test = testResult(p.test);
+  if (p.logged_in) return `<span class="ok">${escapeHtml(p.account)}</span>${test}`;
+  const err = p.error ? `<br><span class="bad">${escapeHtml(p.error)}</span>` : "";
+  return `<span class="muted">Not logged in</span>${err}${test}`;
+}
+
+function testResult(t) {
+  if (!t) return "";
+  const when = escapeHtml(t.ran_at.replace("T", " "));
+  if (!t.ok) return `<br><span class="bad">Test failed (${when}): ${escapeHtml(t.error)}</span>`;
+  const automation = t.webdriver ? '<span class="bad">automation visible to page</span>' : "automation hidden";
+  return `<br><span class="muted">Test passed (${when}): read "${escapeHtml(t.title)}" as ${escapeHtml(t.account)}, ${automation}</span>`;
+}
+
+function escapeHtml(s) {
+  return String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+
+async function refresh() {
+  const list = await api("GET", "/api/profiles");
+  if (!list.length) {
+    tbody.innerHTML = '<tr><td colspan="4" class="muted">No profiles yet. Add one below.</td></tr>';
+  } else {
+    tbody.innerHTML = list.map(p => `
+      <tr class="${p.selected ? "selected" : ""}">
+        <td>${escapeHtml(p.name)}${p.selected ? ' <span class="muted">(selected)</span>' : ""}</td>
+        <td>${statusCell(p)}</td>
+        <td class="hide-small muted">${p.last_checked ? escapeHtml(p.last_checked.replace("T", " ")) : "Never"}</td>
+        <td><div class="actions">
+          <button data-action="login" data-name="${escapeHtml(p.name)}" ${p.busy ? "disabled" : ""}>Log in</button>
+          <button data-action="check" data-name="${escapeHtml(p.name)}" ${p.busy ? "disabled" : ""}>Check login</button>
+          <button data-action="test" data-name="${escapeHtml(p.name)}" ${p.busy ? "disabled" : ""}>Test</button>
+          <button data-action="select" data-name="${escapeHtml(p.name)}" ${p.selected ? "disabled" : ""}>Select</button>
+          <button data-action="delete" data-name="${escapeHtml(p.name)}" ${p.busy ? "disabled" : ""}>Delete</button>
+        </div></td>
+      </tr>`).join("");
+  }
+  // keep refreshing while a Chrome window is open so the result shows up
+  clearTimeout(pollTimer);
+  if (list.some(p => p.busy)) pollTimer = setTimeout(refresh, 2000);
+}
+
+tbody.addEventListener("click", async (e) => {
+  const btn = e.target.closest("button[data-action]");
+  if (!btn) return;
+  const { action, name } = btn.dataset;
+  const url = `/api/profiles/${encodeURIComponent(name)}`;
+  try {
+    if (action === "login") {
+      await api("POST", `${url}/login`);
+      showMessage("Chrome is opening. Log in to Google there.");
+    } else if (action === "test") {
+      await api("POST", `${url}/test`);
+      showMessage("Opening Google Photos. Look for a green banner at the top of the page.");
+    } else if (action === "check") {
+      await api("POST", `${url}/check`);
+      showMessage("Checking login...");
+    } else if (action === "select") {
+      await api("POST", `${url}/select`);
+      showMessage("");
+    } else if (action === "delete") {
+      if (!confirm(`Delete profile "${name}"? Its saved Google login will be removed.`)) return;
+      await api("DELETE", url);
+      showMessage(`Deleted "${name}".`);
+    }
+  } catch (err) {
+    showMessage(err.message, true);
+  }
+  refresh();
+});
+
+document.getElementById("add-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const input = document.getElementById("new-name");
+  try {
+    await api("POST", "/api/profiles", { name: input.value.trim() });
+    showMessage("Chrome is opening. Log in to Google there.");
+    input.value = "";
+  } catch (err) {
+    showMessage(err.message, true);
+  }
+  refresh();
+});
+
+const scrapeStatus = document.getElementById("scrape-status");
+const fullBtn = document.getElementById("full-btn");
+const changesBtn = document.getElementById("changes-btn");
+const stopBtn = document.getElementById("stop-btn");
+let scrapeTimer = null;
+
+function formatTime(iso) {
+  return iso ? escapeHtml(iso.replace("T", " ")) : "";
+}
+
+// time between two ISO date/times (or from `startIso` until now), as e.g. "3 min 53 s"
+function formatElapsed(startIso, endIso) {
+  const seconds = Math.round(((endIso ? new Date(endIso) : new Date()) - new Date(startIso)) / 1000);
+  const h = Math.floor(seconds / 3600), m = Math.floor(seconds % 3600 / 60), s = seconds % 60;
+  return [h && `${h} h`, (h || m) && `${m} min`, `${s} s`].filter(Boolean).join(" ");
+}
+
+function runSummary(run) {
+  if (!run) return "";
+  const what = { done: "Finished", stopped: "Stopped", failed: "Failed", running: "Interrupted" }[run.status] ?? run.status;
+  const kind = run.kind === "changes" ? "Get changes" : "Full scrape";
+  const cls = run.error ? "bad" : "muted";
+  const err = run.error ? `: ${escapeHtml(run.error)}` : "";
+  const took = run.finished ? `, took ${formatElapsed(run.started, run.finished)}` : "";
+  const counted = run.kind === "changes" ? "items changed or removed" : "items read";
+  return `<p class="${cls}">Last run, ${kind} (${escapeHtml(run.account ?? "")}): ${what} ${formatTime(run.finished ?? run.started)},
+    ${run.items_seen} ${counted}${took}${err}</p>`;
+}
+
+// what the last full scrape found that "get changes" had missed
+function deltaCheck(check) {
+  if (!check) return "";
+  const c = check.counts;
+  const total = c.new + c.changed + c.removed;
+  if (!total) return '<p class="ok">Check of Get changes: the full scrape found nothing Get changes had missed.</p>';
+  const label = { new: "New, not picked up", changed: "Changed, not picked up", removed: "Removed, not picked up" };
+  return `
+    <p class="bad">Check of Get changes: the full scrape found ${total} items Get changes had missed
+      (${c.new} new, ${c.changed} changed, ${c.removed} removed).
+      Changes you made during the full scrape also count here.</p>
+    <details><summary>Show items${check.misses.length < total ? ` (first ${check.misses.length})` : ""}</summary>
+      <table>
+        <thead><tr><th>Item</th><th>Problem</th><th>Details</th></tr></thead>
+        <tbody>${check.misses.map(m => `
+          <tr><td><a href="https://photos.google.com/photo/${escapeHtml(m.media_key)}" target="_blank" rel="noopener">${escapeHtml(m.file_name ?? m.media_key)}</a></td>
+            <td>${label[m.problem]}</td><td>${escapeHtml(m.details ?? "")}</td></tr>`).join("")}
+        </tbody>
+      </table>
+    </details>`;
+}
+
+function totalsTable(totals) {
+  if (!totals.length) return '<p class="muted">Nothing saved yet.</p>';
+  return `
+    <table>
+      <thead><tr><th>Account</th><th>Items</th><th>Videos</th><th>Photos</th>
+        <th class="hide-small">Take up space</th><th class="hide-small">Removed</th>
+        <th class="hide-small">Get changes covers changes after</th></tr></thead>
+      <tbody>${totals.map(t => `
+        <tr><td>${escapeHtml(t.account)}</td><td>${t.items}</td><td>${t.videos}</td><td>${t.photos}</td>
+          <td class="hide-small">${t.takes_up_space}</td><td class="hide-small">${t.removed}</td>
+          <td class="hide-small">${t.delta_token_issued ? formatTime(t.delta_token_issued) : "(run a full scrape first)"}</td></tr>`).join("")}
+      </tbody>
+    </table>`;
+}
+
+async function refreshScrape() {
+  const s = await api("GET", "/api/scrape");
+  fullBtn.disabled = changesBtn.disabled = s.running;
+  stopBtn.hidden = !(s.running && s.progress?.kind === "full");
+  stopBtn.disabled = s.stopping;
+  clearTimeout(scrapeTimer);
+  const p = s.progress;
+  const reached = p?.reached_date ? `, reached items taken on ${escapeHtml(p.reached_date)}` : "";
+  const progress = s.running
+    ? `<p class="muted">${s.stopping ? "Stopping after this page" : p?.kind === "changes" ? "Getting changes" : "Scraping"}...
+        ${p?.items ?? 0} items so far${reached}. Running for ${p ? formatElapsed(p.started) : "0 s"}.</p>`
+    : runSummary(s.last_run);
+  scrapeStatus.innerHTML = progress + (s.running ? "" : deltaCheck(s.delta_check)) + totalsTable(s.totals);
+  if (s.running) scrapeTimer = setTimeout(refreshScrape, 2000);
+}
+
+for (const [btn, url] of [[fullBtn, "/api/scrape/full"], [changesBtn, "/api/scrape/changes"]]) {
+  btn.addEventListener("click", async () => {
+    try {
+      await api("POST", url);
+    } catch (err) {
+      showMessage(err.message, true);
+    }
+    refreshScrape();
+    refresh();
+  });
+}
+
+stopBtn.addEventListener("click", async () => {
+  await api("POST", "/api/scrape/stop");
+  refreshScrape();
+});
+
+refresh().catch(err => showMessage(err.message, true));
+refreshScrape().catch(err => showMessage(err.message, true));
+</script>
+</body>
+</html>

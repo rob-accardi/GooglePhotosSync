@@ -4,5 +4,7 @@ version = "0.1.0"
 description = "Compare a Google Photos library with local photos and videos"
 requires-python = ">=3.12"
 dependencies = [
+    "fastapi>=0.162",
     "playwright>=1.64",
+    "uvicorn>=0.54",
 ]
