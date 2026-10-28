@@ -1,0 +1,11 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# Local data - never commit
+*.db
+*.sqlite
+*.sqlite3
+browser-profile/
+.env
