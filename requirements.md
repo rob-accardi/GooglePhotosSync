@@ -1,6 +1,6 @@
 # Requirements for the Python rewrite
 
-Based on the old C# VideoScraper project (videos only). The rewrite covers photos and videos.
+Based on my old C# VideoScraper project (videos only), which became defunct after Google crippled the Photos Library API and forced us to use the Picker API. The rewrite covers photos and videos.
 
 ## 1. Read Google Photos library
 - 1.1 List every item in the library.
