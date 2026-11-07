@@ -1,7 +1,9 @@
-"""Sends Google Photos' private requests from inside an open Google Photos tab.
+"""Has Playwright run JavaScript in an open Google Photos tab to call Google's undocumented
+batchexecute RPC endpoint.
 
-The JavaScript only sends the request and returns Google's raw answer; the page's
-login cookies go along automatically. All decoding happens in format.py.
+The JavaScript only sends the request and passes Google's raw answer back to Python
+(page.evaluate's return value); the page's login cookies go along automatically.
+All decoding happens in format.py.
 """
 
 import random
@@ -54,27 +56,29 @@ _PAGE_DATA_KEYS = {
 
 
 class GoogleRequestError(Exception):
-    pass
+    """A request to Google Photos failed after all retries."""
 
 
 class GooglePhotosClient:
+    """Sends requests to Google Photos through a logged-in Chrome tab and returns the decoded answers."""
+
     def __init__(self, page: Page):
         self._page = page  # must be a logged-in Google Photos tab
 
-    def library_page(self, page_id: str | None = None) -> gf.Page[gf.LibraryItem]:
+    def get_library_page(self, page_id: str | None = None) -> gf.PageResponse[gf.GoogleItem]:
         return gf.parse_library_page(self._send(gf.RPC_LIBRARY_PAGE, gf.library_page_request(page_id)))
 
-    def item_details(self, media_keys: list[str]) -> list[gf.ItemDetails]:
+    def get_item_details(self, media_keys: list[str]) -> list[gf.GoogleItem]:
         return gf.parse_item_details(self._send(gf.RPC_ITEM_DETAILS, gf.item_details_request(media_keys)))
 
-    def albums_page(self, page_id: str | None = None) -> gf.Page[gf.Album]:
+    def get_albums_page(self, page_id: str | None = None) -> gf.PageResponse[gf.Album]:
         return gf.parse_albums_page(self._send(gf.RPC_ALBUMS_PAGE, gf.albums_page_request(page_id)))
 
-    def album_items_page(self, album: gf.Album, page_id: str | None = None) -> gf.Page[gf.LibraryItem]:
+    def get_album_items_page(self, album: gf.Album, page_id: str | None = None) -> gf.PageResponse[gf.GoogleItem]:
         request = gf.album_items_request(album.media_key, page_id, album.auth_key)
         return gf.parse_album_items_page(self._send(gf.RPC_ALBUM_ITEMS, request))
 
-    def changes(self, delta_token: str | None) -> gf.Changes:
+    def get_changes(self, delta_token: str | None) -> gf.ChangesResponse:
         """What changed since the delta token was issued; see format.RPC_CHANGES."""
         return gf.parse_changes(self._send(gf.RPC_CHANGES, gf.changes_request(delta_token)))
 

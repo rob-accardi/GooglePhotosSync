@@ -4,7 +4,7 @@ import sqlite3
 from contextlib import closing
 from datetime import datetime
 
-from .google.format import ChangedItem, ItemDetails, LibraryItem
+from .google.format import CHANGES_FIELDS, GoogleItem
 from .settings import DATA_DIR, ensure_data_dir
 
 DB_FILE = DATA_DIR / "library.db"
@@ -13,6 +13,7 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS google_items (
     account               TEXT NOT NULL,  -- Google account email
     media_key             TEXT NOT NULL,  -- Google's ID for the item; also in its URL
+    kind                  TEXT,           -- photo or video
     dedup_key             TEXT,
     file_name             TEXT,
     description           TEXT,
@@ -26,8 +27,6 @@ CREATE TABLE IF NOT EXISTS google_items (
     takes_up_space        INTEGER,        -- 1/0; NULL if Google didn't say
     space_taken           INTEGER,        -- bytes counted against storage
     is_original_quality   INTEGER,
-    is_archived           INTEGER,
-    is_favorite           INTEGER,
     is_live_photo         INTEGER,
     thumbnail_url         TEXT,
     first_seen            TEXT NOT NULL,
@@ -65,52 +64,6 @@ CREATE TABLE IF NOT EXISTS delta_tokens (
 );
 """
 
-_UPSERT_ITEM = """
-INSERT INTO google_items (
-    account, media_key, dedup_key, file_name, description, taken_utc, taken_utc_offset_ms,
-    uploaded_utc, duration_ms, width, height, size, takes_up_space, space_taken,
-    is_original_quality, is_archived, is_favorite, is_live_photo, thumbnail_url,
-    first_seen, last_seen, last_full_seen
-) VALUES (
-    :account, :media_key, :dedup_key, :file_name, :description, :taken_utc, :taken_utc_offset_ms,
-    :uploaded_utc, :duration_ms, :width, :height, :size, :takes_up_space, :space_taken,
-    :is_original_quality, :is_archived, :is_favorite, :is_live_photo, :thumbnail_url,
-    :now, :now, :now
-)
-ON CONFLICT (account, media_key) DO UPDATE SET
-    dedup_key = excluded.dedup_key, file_name = excluded.file_name,
-    description = excluded.description, taken_utc = excluded.taken_utc,
-    taken_utc_offset_ms = excluded.taken_utc_offset_ms, uploaded_utc = excluded.uploaded_utc,
-    duration_ms = excluded.duration_ms, width = excluded.width, height = excluded.height,
-    size = excluded.size, takes_up_space = excluded.takes_up_space,
-    space_taken = excluded.space_taken, is_original_quality = excluded.is_original_quality,
-    is_archived = excluded.is_archived, is_favorite = excluded.is_favorite,
-    is_live_photo = excluded.is_live_photo, thumbnail_url = excluded.thumbnail_url,
-    last_seen = excluded.last_seen, last_full_seen = excluded.last_full_seen, removed = NULL
-"""
-
-# Changes from gJL1hd don't include favorite/archived/thumbnail, so those are left as they are
-_UPSERT_CHANGED_ITEM = """
-INSERT INTO google_items (
-    account, media_key, file_name, description, taken_utc, taken_utc_offset_ms, uploaded_utc,
-    duration_ms, width, height, size, takes_up_space, space_taken, is_original_quality,
-    first_seen, last_seen
-) VALUES (
-    :account, :media_key, :file_name, :description, :taken_utc, :taken_utc_offset_ms, :uploaded_utc,
-    :duration_ms, :width, :height, :size, :takes_up_space, :space_taken, :is_original_quality,
-    :now, :now
-)
-ON CONFLICT (account, media_key) DO UPDATE SET
-    file_name = excluded.file_name, description = excluded.description,
-    taken_utc = excluded.taken_utc, taken_utc_offset_ms = excluded.taken_utc_offset_ms,
-    uploaded_utc = excluded.uploaded_utc, duration_ms = excluded.duration_ms,
-    width = excluded.width, height = excluded.height, size = excluded.size,
-    takes_up_space = excluded.takes_up_space, space_taken = excluded.space_taken,
-    is_original_quality = excluded.is_original_quality,
-    last_seen = excluded.last_seen, removed = NULL
-"""
-
-
 def connect() -> sqlite3.Connection:
     ensure_data_dir()
     conn = sqlite3.connect(DB_FILE)
@@ -129,13 +82,17 @@ def _update_old_tables(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE google_items ADD COLUMN last_full_seen TEXT")
         # until now only full scrapes saved items
         conn.execute("UPDATE google_items SET last_full_seen = last_seen")
+    if "kind" not in item_columns:
+        conn.execute("ALTER TABLE google_items ADD COLUMN kind TEXT")
+        # until now only videos had a duration
+        conn.execute("UPDATE google_items SET kind = CASE WHEN duration_ms IS NULL THEN 'photo' ELSE 'video' END")
     run_columns = _columns(conn, "scrape_runs")
     if "kind" not in run_columns:
         conn.execute("ALTER TABLE scrape_runs ADD COLUMN kind TEXT")
         conn.execute("UPDATE scrape_runs SET kind = 'full'")
     if "delta_checked" not in run_columns:
         conn.execute("ALTER TABLE scrape_runs ADD COLUMN delta_checked INTEGER")
-    old = [c for c in ("raw_library", "raw_details") if c in item_columns]
+    old = [c for c in ("raw_library", "raw_details", "is_archived", "is_favorite") if c in item_columns]
     for column in old:
         conn.execute(f"ALTER TABLE google_items DROP COLUMN {column}")
     conn.commit()
@@ -147,60 +104,31 @@ def _columns(conn: sqlite3.Connection, table: str) -> set[str]:
     return {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
 
 
-def save_items(conn: sqlite3.Connection, account: str, items: list[LibraryItem],
-               details: dict[str, ItemDetails]) -> None:
+def save_items(conn: sqlite3.Connection, account: str, items: list[GoogleItem],
+               fields: tuple[str, ...], full_scrape: bool) -> None:
+    """Add or update items, writing only the columns in `fields`; other columns keep their values.
+
+    `fields` is one of the *_FIELDS lists in format.py: the fields the request filled in.
+    `full_scrape` also sets last_full_seen.
+    """
+    seen = ["last_seen", "last_full_seen"] if full_scrape else ["last_seen"]
+    columns = ["account", "media_key", *fields, "first_seen", *seen]
+    sql = (f"INSERT INTO google_items ({', '.join(columns)}) "
+           f"VALUES ({', '.join(':' + c for c in columns)}) "
+           "ON CONFLICT (account, media_key) DO UPDATE SET "
+           + ", ".join(f"{c} = excluded.{c}" for c in [*fields, *seen])
+           + ", removed = NULL")
     now = _now()
-    rows = [_item_row(account, item, details.get(item.media_key), now) for item in items]
+    rows = [{"account": account, "media_key": item.media_key, **_item_values(item, fields),
+             "first_seen": now, "last_seen": now, "last_full_seen": now} for item in items]
     with conn:
-        conn.executemany(_UPSERT_ITEM, rows)
+        conn.executemany(sql, rows)
 
 
-def _item_row(account: str, item: LibraryItem, d: ItemDetails | None, now: str) -> dict:
-    return {
-        "account": account,
-        "media_key": item.media_key,
-        "dedup_key": item.dedup_key,
-        "file_name": d.file_name if d else None,
-        "description": d.description if d else None,
-        "taken_utc": _iso(item.taken),
-        "taken_utc_offset_ms": item.taken_utc_offset_ms,
-        "uploaded_utc": _iso(item.uploaded),
-        "duration_ms": item.duration_ms,
-        "width": item.width,
-        "height": item.height,
-        "size": d.size if d else None,
-        "takes_up_space": d.takes_up_space if d else None,
-        "space_taken": d.space_taken if d else None,
-        "is_original_quality": d.is_original_quality if d else None,
-        "is_archived": item.is_archived,
-        "is_favorite": item.is_favorite,
-        "is_live_photo": item.is_live_photo,
-        "thumbnail_url": item.thumbnail_url,
-        "now": now,
-    }
-
-
-def save_changed_items(conn: sqlite3.Connection, account: str, items: list[ChangedItem]) -> None:
-    now = _now()
-    rows = [{
-        "account": account,
-        "media_key": item.media_key,
-        "file_name": item.file_name,
-        "description": item.description,
-        "taken_utc": _iso(item.taken),
-        "taken_utc_offset_ms": item.taken_utc_offset_ms,
-        "uploaded_utc": _iso(item.uploaded),
-        "duration_ms": item.duration_ms,
-        "width": item.width,
-        "height": item.height,
-        "size": item.size,
-        "takes_up_space": item.takes_up_space,
-        "space_taken": item.space_taken,
-        "is_original_quality": item.is_original_quality,
-        "now": now,
-    } for item in items]
-    with conn:
-        conn.executemany(_UPSERT_CHANGED_ITEM, rows)
+def _item_values(item: GoogleItem, fields: tuple[str, ...]) -> dict:
+    """The item's values for those fields, as stored in the database."""
+    values = {field: getattr(item, field) for field in fields}
+    return {field: v.isoformat() if isinstance(v, datetime) else v for field, v in values.items()}
 
 
 def mark_removed(conn: sqlite3.Connection, account: str, media_keys: list[str]) -> None:
@@ -225,15 +153,12 @@ def mark_unseen_removed(conn: sqlite3.Connection, account: str, since: str) -> l
     return keys
 
 
-# Fields both a full scrape and "get changes" fill in, so a difference means "get changes" missed it
-_COMPARED_FIELDS = ["file_name", "description", "taken_utc", "taken_utc_offset_ms", "uploaded_utc",
-                    "duration_ms", "width", "height", "size", "takes_up_space", "space_taken",
-                    "is_original_quality"]
+def find_delta_misses(conn: sqlite3.Connection, account: str, items: list[GoogleItem]) -> list[dict]:
+    """Compare a page from a full scrape with the database, before the page is saved.
 
-
-def find_delta_misses(conn: sqlite3.Connection, account: str, items: list[LibraryItem],
-                      details: dict[str, ItemDetails]) -> list[dict]:
-    """Compare a page from a full scrape with the database, before the page is saved."""
+    Only CHANGES_FIELDS are compared: "get changes" fills in those, so a difference there
+    means it missed something.
+    """
     misses = []
     for item in items:
         row = conn.execute("SELECT * FROM google_items WHERE account = ? AND media_key = ?",
@@ -245,8 +170,8 @@ def find_delta_misses(conn: sqlite3.Connection, account: str, items: list[Librar
             misses.append({"media_key": item.media_key, "problem": "changed",
                            "details": "marked removed in the database, but still in Google Photos"})
             continue
-        new = _item_row(account, item, details.get(item.media_key), "")
-        different = [f"{field}: {row[field]!r} -> {new[field]!r}" for field in _COMPARED_FIELDS
+        new = _item_values(item, CHANGES_FIELDS)
+        different = [f"{field}: {row[field]!r} -> {new[field]!r}" for field in CHANGES_FIELDS
                      if _normalize(row[field]) != _normalize(new[field])]
         if different:
             misses.append({"media_key": item.media_key, "problem": "changed", "details": "; ".join(different)})
@@ -288,6 +213,15 @@ def get_delta_token(conn: sqlite3.Connection, account: str) -> str | None:
     return row["token"] if row else None
 
 
+def get_delta_token_issued(account: str | None) -> str | None:
+    """When the account's saved delta token was issued, or None if it has none."""
+    if not account:
+        return None
+    with closing(connect()) as conn:
+        row = conn.execute("SELECT issued FROM delta_tokens WHERE account = ?", (account,)).fetchone()
+    return row["issued"] if row else None
+
+
 def save_delta_token(conn: sqlite3.Connection, account: str, token: str, issued: str) -> None:
     """`issued` is when Google sent the token; later changes show up in "get changes"."""
     with conn:
@@ -324,18 +258,14 @@ def totals_by_account() -> list[dict]:
         return [dict(row) for row in conn.execute("""
             SELECT i.account,
                    SUM(removed IS NULL) AS items,
-                   SUM(removed IS NULL AND duration_ms IS NOT NULL) AS videos,
-                   SUM(removed IS NULL AND duration_ms IS NULL) AS photos,
+                   SUM(removed IS NULL AND kind = 'video') AS videos,
+                   SUM(removed IS NULL AND kind = 'photo') AS photos,
                    SUM(removed IS NULL AND takes_up_space = 1) AS takes_up_space,
                    SUM(removed IS NOT NULL) AS removed,
                    t.issued AS delta_token_issued
             FROM google_items i LEFT JOIN delta_tokens t ON t.account = i.account
             GROUP BY i.account ORDER BY i.account
         """)]
-
-
-def _iso(when: datetime | None) -> str | None:
-    return when.isoformat() if when else None
 
 
 def _now() -> str:
