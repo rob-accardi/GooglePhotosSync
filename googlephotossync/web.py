@@ -3,7 +3,8 @@
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, RedirectResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from .google import profiles, scrape
@@ -11,15 +12,34 @@ from .google import profiles, scrape
 STATIC_DIR = Path(__file__).parent / "static"
 
 app = FastAPI(title="GooglePhotosSync")
+app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")  # style.css, common.js
 
 
-class NewProfile(BaseModel):
+class AddProfileRequest(BaseModel):
     name: str
 
 
 @app.get("/")
 def index():
+    """The Library page."""
     return FileResponse(STATIC_DIR / "index.html")
+
+
+@app.get("/profiles")
+def profiles_page():
+    return FileResponse(STATIC_DIR / "profiles.html")
+
+
+@app.get("/login-help")
+def login_help():
+    """Instructions page shown in the Chrome window that opens to log in a profile."""
+    return FileResponse(STATIC_DIR / "login-help.html")
+
+
+@app.get("/login-help/google")
+def open_google_login():
+    """The instructions page's "Open Google login" button links here."""
+    return RedirectResponse(profiles.LOGIN_URL)
 
 
 @app.get("/api/profiles")
@@ -28,7 +48,7 @@ def get_profiles():
 
 
 @app.post("/api/profiles")
-def add_profile(body: NewProfile):
+def add_profile(body: AddProfileRequest):
     _run(profiles.create_profile, body.name)
     _run(profiles.start_login, body.name)
 
