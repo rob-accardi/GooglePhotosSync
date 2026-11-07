@@ -4,15 +4,14 @@ from pathlib import Path
 
 import uvicorn
 
-HOST = "127.0.0.1"  # this computer only; the server opens Chrome windows here
-PORT = 8000
+from .settings import SERVER_HOST, SERVER_PORT, SERVER_URL
 
 if __name__ == "__main__":
-    print(f"Open http://{HOST}:{PORT} in your browser")
+    print(f"Open {SERVER_URL} in your browser")
     uvicorn.run(
         "googlephotossync.web:app",
-        host=HOST,
-        port=PORT,
+        host=SERVER_HOST,
+        port=SERVER_PORT,
         # restart when code changes; only watch the code, not data/ where Chrome writes
         reload=True,
         reload_dirs=[str(Path(__file__).parent)],

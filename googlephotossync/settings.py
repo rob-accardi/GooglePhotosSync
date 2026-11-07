@@ -9,6 +9,10 @@ PROJECT_DIR = Path(__file__).resolve().parent.parent
 DATA_DIR = PROJECT_DIR / "data"
 SETTINGS_FILE = DATA_DIR / "settings.json"
 
+SERVER_HOST = "127.0.0.1"  # this computer only; the server opens Chrome windows here
+SERVER_PORT = 8000
+SERVER_URL = f"http://{SERVER_HOST}:{SERVER_PORT}"
+
 
 def ensure_data_dir() -> None:
     """Create DATA_DIR if needed, with a .gitignore that makes git ignore everything in it."""

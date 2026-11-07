@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Log in to Google</title>
+<style>
+  :root {
+    --bg: #ffffff; --fg: #1f2328; --muted: #656d76; --border: #d0d7de;
+    --accent: #0969da; --ok: #1a7f37; --bad: #cf222e;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0d1117; --fg: #e6edf3; --muted: #8d96a0; --border: #30363d;
+      --accent: #4493f8; --ok: #3fb950; --bad: #f85149;
+    }
+  }
+  body { background: var(--bg); color: var(--fg); font: 16px/1.6 system-ui, sans-serif; margin: 0; padding: 32px 16px; }
+  main { max-width: 640px; margin: 0 auto; }
+  h1 { font-size: 24px; margin: 0 0 4px; }
+  .muted { color: var(--muted); } .ok { color: var(--ok); } .bad { color: var(--bad); }
+  ol { padding-left: 22px; }
+  li { margin-bottom: 8px; }
+  a.button { display: inline-block; padding: 8px 18px; border-radius: 6px; background: var(--accent);
+             color: #fff; text-decoration: none; font-weight: 600; }
+  #status { margin-top: 24px; font-size: 18px; min-height: 1.6em; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Log in to Google</h1>
+  <p class="muted">GooglePhotosSync profile: <b id="profile-name"></b></p>
+  <ol>
+    <li>Click <b>Open Google login</b>. Google's login page opens in a new tab.</li>
+    <li>Log in with the Google account whose photos you want this app to read.</li>
+    <li>If Chrome shows "Make Chrome your own", choose the button that continues without signing in,
+      not "Continue as …". The app only needs the Google login.</li>
+    <li>When Google Photos has loaded, this tab comes back to show the result, and the window closes by itself.</li>
+  </ol>
+  <a class="button" href="/login-help/google" target="_blank" rel="noopener">Open Google login</a>
+  <div id="status"></div>
+</main>
+
+<script>
+const profileName = new URLSearchParams(location.search).get("profile");
+const statusLine = document.getElementById("status");
+const openedAt = Date.now() - 1000;  // the server's times have whole seconds only
+document.getElementById("profile-name").textContent = profileName;
+
+// Shows the login result once the app has saved one for this profile since this page opened
+async function checkLogin() {
+  try {
+    const profiles = await (await fetch("/api/profiles")).json();
+    const p = profiles.find(p => p.name === profileName);
+    const checkedSinceOpened = p?.last_checked && new Date(p.last_checked).getTime() >= openedAt;
+    if (p?.busy === "checking" && !checkedSinceOpened) {
+      statusLine.className = "muted";
+      statusLine.textContent = "Login detected. Reading your account...";
+    } else if (checkedSinceOpened && p.logged_in) {
+      statusLine.className = "ok";
+      statusLine.textContent = `Logged in as ${p.account}. This window closes in a few seconds.`;
+      return;  // done; the app closes the window
+    } else if (checkedSinceOpened) {
+      statusLine.className = "bad";
+      statusLine.textContent = p.error || "The login didn't work. Close this window and try again.";
+      return;
+    }
+  } catch {
+    // the app's server is restarting; try again
+  }
+  timer = setTimeout(checkLogin, 1000);
+}
+let timer = null;
+checkLogin();
+// Chrome slows timers in background tabs, so check right away when the app brings this tab back
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible") { clearTimeout(timer); checkLogin(); }
+});
+</script>
+</body>
+</html>

@@ -6,7 +6,10 @@ Chrome does not allow automation tools to control.
 
 Logging in happens in a plain Chrome window with no automation attached, because
 Google refuses logins in browsers it detects are being controlled by a program.
-We only watch the tab addresses; Playwright attaches once Google Photos has loaded.
+The window opens on our instructions page (static/login-help.html), which has a
+button that opens Google's login in a new tab. We only watch the tab addresses;
+Playwright attaches once Google Photos has loaded, brings the instructions tab back
+to the front to show the result, and closes the window a few seconds later.
 """
 
 import json
@@ -17,6 +20,7 @@ import socket
 import subprocess
 import threading
 import time
+import urllib.parse
 import urllib.request
 from datetime import datetime
 from pathlib import Path
@@ -27,7 +31,7 @@ from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 from playwright.sync_api import sync_playwright
 
 from .format import PAGE_DATA_ACCOUNT
-from ..settings import DATA_DIR, ensure_data_dir, load_settings, save_settings
+from ..settings import DATA_DIR, SERVER_URL, ensure_data_dir, load_settings, save_settings
 
 PROFILES_DIR = DATA_DIR / "browser-profiles"
 INFO_FILE = "gps-profile.json"  # our notes about the profile, stored inside its folder
@@ -35,6 +39,8 @@ PHOTOS_URL = "https://photos.google.com/"
 # Logged-out visits to photos.google.com land on a marketing page with no login button,
 # so start at the login page; Google skips it and goes on to Photos if already logged in.
 LOGIN_URL = "https://accounts.google.com/ServiceLogin?continue=https://photos.google.com/"
+LOGIN_HELP_URL = f"{SERVER_URL}/login-help"  # our instructions page; ?profile=<name> is added
+LOGIN_DONE_SECONDS = 5  # how long the instructions page shows "logged in" before Chrome closes
 CHECK_TIMEOUT_MS = 60 * 1000
 # Reads the logged-in account from the page; it only exists once signed in
 READ_ACCOUNT_JS = "key => window.WIZ_global_data?.[key] ?? null"
@@ -103,7 +109,7 @@ def select_profile(name: str) -> None:
 
 
 def start_login(name: str) -> None:
-    """Open plain Chrome on the Google login page; check the login once the window is closed."""
+    """Open plain Chrome on our login instructions page and wait for the user to log in to Google."""
     run_in_background(name, "login", _login_worker)
 
 
@@ -115,6 +121,11 @@ def start_check(name: str) -> None:
 def start_test(name: str) -> None:
     """Open Google Photos with the profile and run test JavaScript in the page."""
     run_in_background(name, "testing", _test_worker)
+
+
+def get_account(name: str | None) -> str | None:
+    """The Google account the profile was last seen logged in as, or None."""
+    return _read_info(name).get("account") if name else None
 
 
 def busy_task(name: str | None) -> str | None:
@@ -154,7 +165,7 @@ def _login_worker(name: str) -> None:
         "--no-first-run",
         "--no-default-browser-check",
         "--disable-sync",  # this profile only needs the Google login, not bookmarks/extensions
-        LOGIN_URL,
+        f"{LOGIN_HELP_URL}?{urllib.parse.urlencode({'profile': name})}",
     ])
 
     # wait for a tab to reach Google Photos (logged in) or for the user to close Chrome
@@ -171,7 +182,8 @@ def _login_worker(name: str) -> None:
 
 
 def _finish_login(name: str, port: int, chrome_process: subprocess.Popen) -> None:
-    """Login is done: read the account from the Photos tab, then close Chrome."""
+    """Login is done: read the account from the Photos tab, show the result on the
+    instructions tab, then close Chrome."""
     try:
         with sync_playwright() as p:
             browser = p.chromium.connect_over_cdp(f"http://127.0.0.1:{port}")
@@ -179,8 +191,17 @@ def _finish_login(name: str, port: int, chrome_process: subprocess.Popen) -> Non
             page = next(pg for pg in pages if pg.url.startswith(PHOTOS_URL))
             page.wait_for_function(READ_ACCOUNT_JS, arg=PAGE_DATA_ACCOUNT, timeout=CHECK_TIMEOUT_MS)
             account = page.evaluate(READ_ACCOUNT_JS, PAGE_DATA_ACCOUNT)
-            # close Chrome properly so it saves the login to disk
-            browser.new_browser_cdp_session().send("Browser.close")
+            # the instructions tab watches for this result and shows it
+            _save_result(name, logged_in=True, account=account)
+            try:
+                help_page = next((pg for pg in pages if pg.url.startswith(f"{LOGIN_HELP_URL}?")), None)
+                if help_page:
+                    help_page.bring_to_front()
+                    time.sleep(LOGIN_DONE_SECONDS)
+                # close Chrome properly so it saves the login to disk
+                browser.new_browser_cdp_session().send("Browser.close")
+            except PlaywrightError:
+                pass  # the user closed the window first; the login is already saved
     except (PlaywrightError, StopIteration) as e:
         chrome_process.wait()  # leave it to the user to close Chrome
         _save_result(name, logged_in=False, error=f"Couldn't read the account: {e}")
@@ -189,7 +210,6 @@ def _finish_login(name: str, port: int, chrome_process: subprocess.Popen) -> Non
         chrome_process.wait(timeout=30)
     except subprocess.TimeoutExpired:
         pass  # still closing; the login is already confirmed
-    _save_result(name, logged_in=True, account=account)
 
 
 def _open_tab_urls(port: int) -> list[str]:
