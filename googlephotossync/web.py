@@ -6,7 +6,6 @@ from pathlib import Path
 from fastapi import Depends, FastAPI, HTTPException
 from fastapi.responses import FileResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
 
 from .google import profiles, scrape
 from .settings import load_settings, save_settings
@@ -17,10 +16,6 @@ TERMS_VERSION = 1
 
 app = FastAPI(title="GooglePhotosSync")
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")  # style.css, common.js
-
-
-class AddProfileRequest(BaseModel):
-    name: str
 
 
 def _terms_accepted() -> bool:
@@ -38,17 +33,10 @@ _GOOGLE = [Depends(_require_terms)]
 
 @app.get("/")
 def index():
-    """The Library page."""
+    """The main page: accounts and their Google Photos scrapes."""
     if not _terms_accepted():
         return RedirectResponse("/terms")
     return FileResponse(STATIC_DIR / "index.html")
-
-
-@app.get("/profiles")
-def profiles_page():
-    if not _terms_accepted():
-        return RedirectResponse("/terms")
-    return FileResponse(STATIC_DIR / "profiles.html")
 
 
 @app.get("/terms")
@@ -82,9 +70,11 @@ def get_profiles():
 
 
 @app.post("/api/profiles", dependencies=_GOOGLE)
-def add_profile(body: AddProfileRequest):
-    _run(profiles.create_profile, body.name)
-    _run(profiles.start_login, body.name)
+def add_profile():
+    """The page's + tab: a new account, logged in through the window that opens."""
+    name = profiles.create_profile()
+    _run(profiles.start_login, name)
+    return {"name": name}
 
 
 @app.post("/api/profiles/{name}/login", dependencies=_GOOGLE)

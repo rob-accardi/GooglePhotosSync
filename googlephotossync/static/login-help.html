@@ -29,7 +29,6 @@
 <body>
 <main>
   <h1>Log in to Google</h1>
-  <p class="muted">GooglePhotosSync profile: <b id="profile-name"></b></p>
   <ol>
     <li>Click <b>Open Google login</b>. Google's login page opens in a new tab.</li>
     <li>Log in with the Google account whose photos you want this app to read.</li>
@@ -45,7 +44,6 @@
 const profileName = new URLSearchParams(location.search).get("profile");
 const statusLine = document.getElementById("status");
 const openedAt = Date.now() - 1000;  // the server's times have whole seconds only
-document.getElementById("profile-name").textContent = profileName;
 
 // Shows the login result once the app has saved one for this profile since this page opened
 async function checkLogin() {

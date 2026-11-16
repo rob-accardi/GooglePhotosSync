@@ -1,4 +1,4 @@
-/* Styles shared by the Library page (index.html) and the Profiles page (profiles.html) */
+/* Styles shared by the main page (index.html) and the other pages */
 :root {
   --bg: #f6f8fa; --card: #ffffff; --fg: #1f2328; --muted: #656d76; --border: #d0d7de;
   --accent: #0969da; --ok: #1a7f37; --bad: #cf222e; --row: #eef4fc;

@@ -92,8 +92,9 @@ class GooglePhotosClient:
         self._log_error = log_error or (lambda details: None)
         self._sent: list[float] = []  # time.monotonic() of each request sent
 
-    def get_library_page(self, page_id: str | None = None) -> gf.PageResponse[gf.GoogleItem]:
-        return gf.parse_library_page(self._send(gf.RPC_LIBRARY_PAGE, gf.library_page_request(page_id)))
+    def get_library_page(self, page_id: str | None = None,
+                         source: int = gf.LIBRARY_MAIN) -> gf.PageResponse[gf.GoogleItem]:
+        return gf.parse_library_page(self._send(gf.RPC_LIBRARY_PAGE, gf.library_page_request(page_id, source)))
 
     def get_item_details(self, media_keys: list[str]) -> list[gf.GoogleItem]:
         return gf.parse_item_details(self._send(gf.RPC_ITEM_DETAILS, gf.item_details_request(media_keys)))
@@ -106,8 +107,19 @@ class GooglePhotosClient:
         return gf.parse_album_items_page(self._send(gf.RPC_ALBUM_ITEMS, request))
 
     def get_changes(self, delta_token: str | None) -> gf.ChangesResponse:
-        """What changed since the delta token was issued; see format.RPC_CHANGES."""
-        return gf.parse_changes(self._send(gf.RPC_CHANGES, gf.changes_request(delta_token)))
+        """Everything that changed since the delta token was issued, from all the parts Google
+        splits it into; see format.RPC_CHANGES. Without a delta token, only the first part
+        (the newest uploads), since the rest would be the whole library."""
+        changes = gf.parse_changes(self._send(gf.RPC_CHANGES, gf.changes_request(delta_token)))
+        # the first part's delta token is kept: it was issued before the later parts were read,
+        # so anything that changes meanwhile shows up next time
+        while delta_token and changes.next_page:
+            more = gf.parse_changes(
+                self._send(gf.RPC_CHANGES, gf.changes_request(delta_token, changes.next_page)))
+            changes.items += more.items
+            changes.removed_ids += more.removed_ids
+            changes.next_page = more.next_page
+        return changes
 
     def _send(self, rpcid: str, payload: list):
         """Send one request, retrying on failure (Google sometimes returns empty or error responses).
@@ -127,10 +139,10 @@ class GooglePhotosClient:
                 retry_after = _retry_after_seconds(response)
                 self._log_error(self._error_details(rpcid, attempt, e, response, retry_after))
                 if response and response["status"] == 429:
-                    raise RateLimitedError(f"Google is limiting requests (HTTP 429 on {rpcid}).",
+                    raise RateLimitedError("Google asked the app to slow down.",
                                            retry_after) from e
                 if attempt == MAX_ATTEMPTS:
-                    raise GoogleRequestError(f"{rpcid} request failed after {MAX_ATTEMPTS} tries: {e}") from e
+                    raise GoogleRequestError(f"Google Photos didn't answer properly after {MAX_ATTEMPTS} tries.") from e
                 time.sleep(RETRY_DELAY_SECONDS * attempt)
 
     def _error_details(self, rpcid: str, attempt: int, error: Exception, response: dict | None,

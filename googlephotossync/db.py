@@ -51,6 +51,7 @@ CREATE TABLE IF NOT EXISTS scrape_runs (
     first_run_id  INTEGER,  -- the run this full scrape began in (itself, unless resumed)
     scrape_started TEXT,    -- when the full scrape began; items not seen since then are removed
     page_id       TEXT,     -- next library page to read; NULL for the first page
+    library_source INTEGER, -- which part page_id is in: 1 = main library, 2 = archive
     new_token     TEXT,     -- delta token to save once the whole library has been read
     token_issued  TEXT
 );
@@ -125,8 +126,8 @@ def _update_old_tables(conn: sqlite3.Connection) -> None:
         conn.execute("UPDATE scrape_runs SET kind = 'full'")
     if "delta_checked" not in run_columns:
         conn.execute("ALTER TABLE scrape_runs ADD COLUMN delta_checked INTEGER")
-    for column in ("first_run_id INTEGER", "scrape_started TEXT", "page_id TEXT", "new_token TEXT",
-                   "token_issued TEXT"):
+    for column in ("first_run_id INTEGER", "scrape_started TEXT", "page_id TEXT", "library_source INTEGER",
+                   "new_token TEXT", "token_issued TEXT"):
         if column.split()[0] not in run_columns:
             conn.execute(f"ALTER TABLE scrape_runs ADD COLUMN {column}")
     old = [c for c in ("raw_library", "raw_details", "is_archived", "is_favorite") if c in item_columns]
@@ -270,10 +271,13 @@ def save_delta_token(conn: sqlite3.Connection, account: str, token: str, issued:
         )
 
 
-def start_run(conn: sqlite3.Connection, kind: str) -> int:
+def start_run(conn: sqlite3.Connection, kind: str, account: str | None) -> int:
+    """`account` is the profile's last known account, so a run that fails before Chrome
+    opens still shows for it; the run replaces it with the account Chrome is logged in to."""
     with conn:
         return conn.execute(
-            "INSERT INTO scrape_runs (kind, started, status) VALUES (?, ?, 'running')", (kind, _now())
+            "INSERT INTO scrape_runs (kind, account, started, status) VALUES (?, ?, ?, 'running')",
+            (kind, account, _now())
         ).lastrowid
 
 
@@ -290,7 +294,8 @@ def find_resumable_full_scrape(conn: sqlite3.Connection, account: str, before_ru
     before reading the whole library."""
     row = conn.execute("SELECT * FROM scrape_runs WHERE kind = 'full' AND account = ? AND id < ? "
                        "ORDER BY id DESC LIMIT 1", (account, before_run or 2**62)).fetchone()
-    if row and row["status"] != "done" and row["scrape_started"]:
+    # no library_source: stopped before the library was read in two parts, so its page ID can't be used
+    if row and row["status"] != "done" and row["scrape_started"] and row["library_source"]:
         return dict(row)
     return None
 
@@ -345,15 +350,22 @@ def rate_limited_until(account: str | None) -> str | None:
     return row["wait_until"] if row and row["wait_until"] > _now() else None
 
 
-def last_run() -> dict | None:
+def last_run(account: str | None) -> dict | None:
+    """The account's newest run."""
+    if not account:
+        return None
     with closing(connect()) as conn:
-        row = conn.execute("SELECT * FROM scrape_runs ORDER BY id DESC LIMIT 1").fetchone()
+        row = conn.execute("SELECT * FROM scrape_runs WHERE account = ? ORDER BY id DESC LIMIT 1",
+                           (account,)).fetchone()
         return dict(row) if row else None
 
 
-def totals_by_account() -> list[dict]:
+def account_totals(account: str | None) -> dict | None:
+    """Item counts for one account, or None if it has no items yet."""
+    if not account:
+        return None
     with closing(connect()) as conn:
-        return [dict(row) for row in conn.execute("""
+        row = conn.execute("""
             SELECT i.account,
                    SUM(removed IS NULL) AS items,
                    SUM(removed IS NULL AND kind = 'video') AS videos,
@@ -362,8 +374,9 @@ def totals_by_account() -> list[dict]:
                    SUM(removed IS NOT NULL) AS removed,
                    t.issued AS delta_token_issued
             FROM google_items i LEFT JOIN delta_tokens t ON t.account = i.account
-            GROUP BY i.account ORDER BY i.account
-        """)]
+            WHERE i.account = ? GROUP BY i.account
+        """, (account,)).fetchone()
+        return dict(row) if row else None
 
 
 def _now() -> str:

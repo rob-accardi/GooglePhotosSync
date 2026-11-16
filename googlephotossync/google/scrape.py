@@ -1,7 +1,8 @@
 """Reading the Google Photos library into the database.
 
-Full scrape: goes through the whole library one page (<LIBRARY_PAGE_SIZE> items) at a time, with one
-request for the page and one for those items' details. Before starting, it gets a
+Full scrape: goes through the whole library one page (about 300 items) at a time, with one
+request for the page and one for those items' details. It reads the main library
+first, then the archive, as the website's two views do. Before starting, it gets a
 delta token, saved when the scrape finishes.
 
 Get changes: sends the saved delta token to get only items added, changed or trashed
@@ -58,15 +59,16 @@ def stop() -> None:
 def status() -> dict:
     name = load_settings().get("selected_profile")
     running = profiles.busy_task(name) in _RUN_TASKS.values()
+    account = profiles.get_account(name)  # everything below is for the selected profile's account
     return {
         "running": running,
         "stopping": running and _stop_requested.is_set(),
         "progress": _progress if running else None,
-        "last_run": (last_run := db.last_run()),
+        "last_run": (last_run := db.last_run(account)),
         "delta_check": db.delta_check_result(last_run),
-        "totals": db.totals_by_account(),
-        # "Get changes" needs a delta token for the selected profile's account
-        "delta_token_issued": db.get_delta_token_issued(account := profiles.get_account(name)),
+        "totals": db.account_totals(account),
+        # "Get changes" needs a delta token
+        "delta_token_issued": db.get_delta_token_issued(account),
         "rate_limited_until": db.rate_limited_until(account),
         "resumable": _resumable_items(account),
     }
@@ -84,21 +86,23 @@ def _resumable_items(account: str | None) -> int | None:
 def _start(kind: str) -> None:
     name = load_settings().get("selected_profile")
     if not name:
-        raise ValueError("Select a profile first.")
+        raise ValueError("Add an account first.")
     if profiles.busy_task(name):
-        raise RuntimeError("This profile is busy. Wait for it to finish.")
+        raise RuntimeError("This account is busy. Wait for it to finish.")
     if until := db.rate_limited_until(profiles.get_account(name)):
         raise RuntimeError(_wait_message(until))
     _stop_requested.clear()
     # set before the thread starts, so the page's next status check already shows this run
     _progress.clear()
-    _progress.update(kind=kind, items=0, reached_date=None, started=_now())
+    # expected: the account's item count from earlier runs, for the page's rough percentage
+    expected = (db.account_totals(profiles.get_account(name)) or {}).get("items")
+    _progress.update(kind=kind, items=0, expected=expected, reached_date=None, archive=False, started=_now())
     profiles.run_in_background(name, _RUN_TASKS[kind], lambda profile: _worker(profile, kind))
 
 
 def _worker(name: str, kind: str) -> None:
     with closing(db.connect()) as conn:
-        run_id = db.start_run(conn, kind)
+        run_id = db.start_run(conn, kind, profiles.get_account(name))
         status, error, account = "failed", None, None
         try:
             with sync_playwright() as p:
@@ -125,7 +129,7 @@ def _worker(name: str, kind: str) -> None:
                 db.clear_rate_limit(conn, account)
         except RateLimitedError as e:
             until = db.record_rate_limit(conn, account, e.retry_after_seconds)
-            error = f"{e} {_wait_message(until)}"
+            error = _wait_message(until)
         except (PlaywrightError, GoogleRequestError, NoDeltaTokenError, RateLimitWaitError) as e:
             error = str(e).splitlines()[0]
         finally:
@@ -136,28 +140,29 @@ def _full_scrape(conn, run_id: int, account: str, client: GooglePhotosClient) ->
     """Save every library page; returns "done", or "stopped" if the user stopped it.
     Carries on from where the account's last full scrape ended, if it didn't finish."""
     if previous := db.find_resumable_full_scrape(conn, account, before_run=run_id):
-        state = {name: previous[name] for name in
-                 ("scrape_started", "page_id", "new_token", "token_issued", "delta_checked", "items_seen")}
+        state = {name: previous[name] for name in ("scrape_started", "page_id", "library_source", "new_token",
+                                                   "token_issued", "delta_checked", "items_seen")}
         state["first_run_id"] = previous["first_run_id"] or previous["id"]
         _progress["items"] = previous["items_seen"]
     else:
         state = _begin_full_scrape(conn, run_id, account, client)
     db.update_run(conn, run_id, **state)
     started, page_id, check = state["scrape_started"], state["page_id"], state["delta_checked"]
+    source = state["library_source"]
     misses_run_id = state["first_run_id"]  # misses from every part of a resumed scrape go together
     resuming = previous is not None
     while True:
         if _stop_requested.is_set():
             return "stopped"
         try:
-            library = client.get_library_page(page_id)
+            library = client.get_library_page(page_id, source)
         except RateLimitedError:
             raise
         except GoogleRequestError:
             if not (resuming and page_id):
                 raise
             # Google may no longer accept an old page ID; read the library from the start instead
-            page_id, resuming, _progress["items"] = None, False, 0
+            page_id, source, resuming, _progress["items"] = None, gf.LIBRARY_MAIN, False, 0
             continue
         resuming = False
         keys = [item.media_key for item in library.items]
@@ -173,10 +178,13 @@ def _full_scrape(conn, run_id: int, account: str, client: GooglePhotosClient) ->
         if dates:
             _progress["reached_date"] = min(dates).date().isoformat()
         page_id = library.next_page_id
-        # saved after each page, so a later run can carry on from here
-        db.update_run(conn, run_id, items_seen=_progress["items"], page_id=page_id)
-        if not page_id:
+        if not page_id and source == gf.LIBRARY_MAIN:
+            source = gf.LIBRARY_ARCHIVE  # main library done; now the archive, from its first page
+            _progress.update(reached_date=None, archive=True)
+        elif not page_id:
             break
+        # saved after each page, so a later run can carry on from here
+        db.update_run(conn, run_id, items_seen=_progress["items"], page_id=page_id, library_source=source)
 
     # the whole library was read, so anything not seen is gone from Google Photos
     removed = db.mark_unseen_removed(conn, account, started)
@@ -196,13 +204,13 @@ def _begin_full_scrape(conn, run_id: int, account: str, client: GooglePhotosClie
     # can report, so whatever this scrape finds that differs is something it missed.
     # The new delta token is taken before reading the library, so anything changed
     # during the scrape shows up in the next "get changes".
+    token_issued = _now()  # just before the request; the delta token comes from its first part
     changes = client.get_changes(delta_token)
-    token_issued = _now()
-    check = delta_token is not None and not changes.more_to_come
+    check = delta_token is not None
     if delta_token:
         db.save_items(conn, account, changes.items, gf.CHANGES_FIELDS, full_scrape=False)
         db.mark_removed(conn, account, changes.removed_ids)
-    return {"first_run_id": run_id, "scrape_started": started, "page_id": None,
+    return {"first_run_id": run_id, "scrape_started": started, "page_id": None, "library_source": gf.LIBRARY_MAIN,
             "new_token": changes.delta_token, "token_issued": token_issued,
             "delta_checked": int(check), "items_seen": 0}
 
@@ -211,9 +219,9 @@ def _get_changes(conn, run_id: int, account: str, client: GooglePhotosClient) ->
     """Save changes since the saved delta token; returns (status, warning or None)."""
     delta_token = db.get_delta_token(conn, account)
     if not delta_token:
-        raise NoDeltaTokenError(f"No delta token for {account} yet. Run a full scrape first.")
+        raise NoDeltaTokenError("Read the whole library once before updating.")
+    token_issued = _now()  # just before the request; the delta token comes from its first part
     changes = client.get_changes(delta_token)
-    token_issued = _now()
     if _stop_requested.is_set():
         return "stopped", None  # nothing saved; the old delta token stays, so the next run gets these changes
     db.save_items(conn, account, changes.items, gf.CHANGES_FIELDS, full_scrape=False)
@@ -222,14 +230,12 @@ def _get_changes(conn, run_id: int, account: str, client: GooglePhotosClient) ->
     db.update_run(conn, run_id, items_seen=_progress["items"])
     if changes.delta_token:
         db.save_delta_token(conn, account, changes.delta_token, token_issued)
-    if changes.more_to_come:
-        return "done", "Google sent only part of the changes. Run a full scrape to catch the rest."
     return "done", None
 
 
 def _wait_message(until: str) -> str:
     when = datetime.fromisoformat(until).strftime("%b %d, %I:%M %p")
-    return f"Google is limiting this account. Try again after {when}."
+    return f"Google asked the app to slow down. Try again after {when}."
 
 
 def _now() -> str:

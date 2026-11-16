@@ -4,6 +4,10 @@ Each profile is its own Chrome user-data folder under data/browser-profiles, wit
 own Google login. They are separate from the user's normal Chrome profiles, which
 Chrome does not allow automation tools to control.
 
+The page shows accounts, not profiles: a new profile is named new-1, new-2... and its
+folder is renamed to the account (e.g. someone@gmail.com) once a login shows which
+account it is.
+
 Logging in happens in a plain Chrome window with no automation attached, because
 Google refuses logins in browsers it detects are being controlled by a program.
 The window opens on our instructions page (static/login-help.html), which has a
@@ -44,7 +48,7 @@ LOGIN_DONE_SECONDS = 5  # how long the instructions page shows "logged in" befor
 CHECK_TIMEOUT_MS = 60 * 1000
 # Reads the logged-in account from the page; it only exists once signed in
 READ_ACCOUNT_JS = "key => window.WIZ_global_data?.[key] ?? null"
-NAME_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,40}$")
+NAME_PATTERN = re.compile(r"^[A-Za-z0-9_.@+-]{1,100}$")  # an account, or new-N before the first login
 CHROME_PATHS = [
     Path(os.environ.get("PROGRAMFILES", r"C:\Program Files")) / "Google/Chrome/Application/chrome.exe",
     Path(os.environ.get("PROGRAMFILES(X86)", r"C:\Program Files (x86)")) / "Google/Chrome/Application/chrome.exe",
@@ -60,6 +64,11 @@ _lock = threading.Lock()
 def list_profiles() -> list[dict]:
     if not PROFILES_DIR.exists():
         return []
+    with _lock:
+        # catches folders a login couldn't rename (Chrome still closing) and ones made before this naming
+        for folder in list(PROFILES_DIR.iterdir()):
+            if folder.is_dir():
+                _name_after_account(folder.name)
     selected = load_settings().get("selected_profile")
     result = []
     for folder in sorted(PROFILES_DIR.iterdir()):
@@ -72,27 +81,44 @@ def list_profiles() -> list[dict]:
     return result
 
 
-def create_profile(name: str) -> None:
-    if not NAME_PATTERN.match(name):
-        raise ValueError("Use 1-40 letters, numbers, dashes or underscores.")
-    folder = _profile_dir(name)
-    if folder.exists():
-        raise ValueError(f"A profile named '{name}' already exists.")
+def create_profile() -> str:
+    """Make a profile named new-N, renamed to its account after login; returns its name."""
     ensure_data_dir()
-    folder.mkdir(parents=True)
+    PROFILES_DIR.mkdir(exist_ok=True)
+    n = 1
+    while _profile_dir(f"new-{n}").exists():
+        n += 1
+    name = f"new-{n}"
+    _profile_dir(name).mkdir()
     _write_info(name, {"account": None, "logged_in": False, "last_checked": None, "error": None})
+    return name
 
-    # the first profile is selected automatically
+
+def _name_after_account(name: str) -> None:
+    """Rename an idle profile's folder to the account it's logged in to. Call with _lock held."""
+    account = _read_info(name).get("account")
+    if not account or account == name or name in _busy or not NAME_PATTERN.match(account):
+        return
+    target = _profile_dir(account)
+    try:
+        if target.exists():
+            # the account was added again: the newer login replaces the older one
+            if account in _busy:
+                return  # tried again once the older one is free
+            shutil.rmtree(target)
+        _profile_dir(name).rename(target)
+    except OSError:
+        return  # Chrome may still be closing; tried again next time the list is read
     settings = load_settings()
-    if not settings.get("selected_profile"):
-        settings["selected_profile"] = name
+    if settings.get("selected_profile") == name:
+        settings["selected_profile"] = account
         save_settings(settings)
 
 
 def delete_profile(name: str) -> None:
     folder = _existing_profile_dir(name)
     if name in _busy:
-        raise RuntimeError("Close the profile's Chrome window first.")
+        raise RuntimeError("Close this account's window first.")
     shutil.rmtree(folder)
 
     settings = load_settings()
@@ -138,7 +164,7 @@ def run_in_background(name: str, task: str, worker) -> None:
     _existing_profile_dir(name)
     with _lock:
         if name in _busy:
-            raise RuntimeError("Chrome is already open for this profile.")
+            raise RuntimeError("A window is already open for this account.")
         _busy[name] = task
     threading.Thread(target=_run_task, args=(name, worker), daemon=True).start()
 
@@ -149,12 +175,13 @@ def _run_task(name: str, worker) -> None:
     finally:
         with _lock:
             _busy.pop(name, None)
+            _name_after_account(name)  # a login or check may have just found the account
 
 
 def _login_worker(name: str) -> None:
     chrome = _find_chrome()
     if chrome is None:
-        _save_result(name, logged_in=False, error="Couldn't find Chrome on this computer.")
+        _save_result(name, logged_in=False, error="Google Chrome needs to be installed on this computer.")
         return
     port = _free_port()
     chrome_process = subprocess.Popen([
@@ -280,7 +307,7 @@ def _check_worker(name: str) -> None:
     if account:
         _save_result(name, logged_in=True, account=account)
     else:
-        _save_result(name, logged_in=False, error="Not logged in. Click Log in.")
+        _save_result(name, logged_in=False, error="Click Log in.")
 
 
 # Shows a banner on the page and returns a few values read from it
@@ -336,7 +363,7 @@ def _describe_error(e: PlaywrightError) -> str:
     if isinstance(e, PlaywrightTimeoutError):
         return "Timed out waiting for Google Photos to load."
     if "closed" in str(e):
-        return "The Chrome window was closed before the check finished."
+        return "The window was closed before the check finished."
     return str(e).splitlines()[0]
 
 
@@ -351,7 +378,7 @@ def _profile_dir(name: str) -> Path:
 def _existing_profile_dir(name: str) -> Path:
     folder = _profile_dir(name)
     if not NAME_PATTERN.match(name) or not folder.is_dir():
-        raise LookupError(f"No profile named '{name}'.")
+        raise LookupError("That account isn't in the app.")
     return folder
 
 

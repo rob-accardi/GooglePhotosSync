@@ -50,14 +50,18 @@ RPC_ALBUMS_PAGE = "Z5xsfc"   # albums
 RPC_ALBUM_ITEMS = "snAcKc"   # items in one album
 RPC_CHANGES     = "gJL1hd"   # get changes since some point defined by a delta token
 
-LIBRARY_PAGE_SIZE = 500
 ITEM_DETAILS_BATCH_SIZE = 5000
-ALBUMS_PAGE_SIZE = 100
-_LIBRARY_SOURCE_ALL = 3  # 1 = main library only, 2 = archive only, 3 = both
+ALBUMS_PAGE_SIZE = 75  # what the website asks for
+# Which items a library page holds. The website never asks for both at once (3):
+# its main Photos view asks for MAIN and its Archive view for ARCHIVE.
+LIBRARY_MAIN = 1
+LIBRARY_ARCHIVE = 2
 
 
-def library_page_request(page_id: str | None = None) -> list:
-    return [page_id, None, LIBRARY_PAGE_SIZE, None, 1, _LIBRARY_SOURCE_ALL]
+def library_page_request(page_id: str | None = None, source: int = LIBRARY_MAIN) -> list:
+    # No page size, like the website; Google then sends about 300 items per page.
+    # Website's first page, as built into photos.google.com on 2026-11-16: [null,null,null,null,1,1]
+    return [page_id, None, None, None, 1, source]
 
 
 def item_details_request(media_keys: list[str]) -> list:
@@ -86,9 +90,10 @@ _CHANGES_REQUEST_TEMPLATE = (
     '[null,null,[1]],[null,null,[[[null,[1],[],[[],[],null,null,null,[]]]],[],[]],[[]]],[[]],'
     '[null,null,[]],[],null,null,[],null,null,[]]]]'
 )
-def changes_request(token: str | None) -> list:
+def changes_request(token: str | None, next_page: str | None = None) -> list:
     request = json.loads(_CHANGES_REQUEST_TEMPLATE)
     request[0][5] = token
+    request[0][3] = next_page  # found by testing on 2026-11-16: gets the next, older part of the changes
     return request
 
 
@@ -181,7 +186,7 @@ class ChangesResponse:
     items: list[GoogleItem]   # only the user's own items
     removed_ids: list[str]    # items moved to the trash
     delta_token: str | None   # send this next time
-    more_to_come: bool        # Google split the changes; the rest weren't fetched
+    next_page: str | None     # Google split the changes; send this to get the next part
 
 
 @dataclass
@@ -225,8 +230,7 @@ def parse_changes(data) -> ChangesResponse:
         items=[_parse_changed_item(raw) for raw in raw_items if not _is_not_owned(raw)],
         removed_ids=[_get(entry, 0, 1, 0) for entry in _get(data, 0, 8) or [] if _get(entry, 0, 1, 0)],
         delta_token=_get(data, 0, 5),
-        # a response without a delta token held a "next page" token here
-        more_to_come=_get(data, 0, 0) is not None,
+        next_page=_get(data, 0, 0),
     )
 
 
