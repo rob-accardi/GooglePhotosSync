@@ -26,7 +26,7 @@
   /* the selected account's login status and buttons */
   #account-bar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 16px; }
   #account-bar .actions button { font-size: 13px; }
-  #scrape-actions[hidden], #account-bar[hidden] { display: none; }
+  #scrape-actions[hidden], #account-bar[hidden], #account-bar button[hidden] { display: none; }
 </style>
 </head>
 <body>
@@ -43,15 +43,12 @@
       <span id="account-state"></span>
       <div class="actions">
         <button data-action="login">Log in</button>
-        <button data-action="check">Check login</button>
-        <button data-action="test">Test</button>
         <button data-action="delete">Remove</button>
       </div>
     </div>
     <div id="scrape-actions" class="actions">
-      <button class="primary" id="full-btn">Read whole library</button>
-      <button class="primary" id="changes-btn">Update</button>
-      <span id="changes-since" class="muted small" style="align-self: center"></span>
+      <button class="primary" id="changes-btn">Sync now</button>
+      <button id="full-btn">Read whole library</button>
     </div>
     <div id="running" hidden>
       <span class="spinner"></span>
@@ -69,22 +66,11 @@
   </section>
   <aside class="help">
     <h3>Google Photos</h3>
-    <p>Each tab is one of your Google accounts. Click a tab to work with that account.
-      Click <b>+</b> to add another account: a window opens with steps for logging in to Google.
-      This doesn't affect your normal browser.</p>
-    <p><b>Log in</b> logs the account back in. <b>Check login</b> makes sure it's still logged in.
-      <b>Test</b> opens Google Photos to make sure the app can read it.
-      <b>Remove</b> logs the account out of the app. Its photo list stays.</p>
-    <p><b>Read whole library</b> makes a list of every photo and video in the account. It takes a few minutes
-      for every 10,000 items.</p>
-    <p><b>Update</b> picks up anything added, edited or deleted in Google Photos since the date shown next to
-      the button. It only takes seconds.</p>
-    <p><b>Stop</b> ends either one early. A stopped read of the whole library picks up where it left off next time.</p>
-    <p>If Google says the app is asking too often, the app stops and waits before trying again:
-      1 hour the first time, then 4 hours, then 24 hours.</p>
-    <p><b>Count toward storage</b> is how many items use up your Google storage space.
-      <b>Deleted</b> is how many items have been deleted from Google Photos.
-      <b>Last updated</b> is when the app's list last matched Google Photos.</p>
+    <p>Each tab is one of your Google accounts. Click <b>+</b> to add one.</p>
+    <p>Click <b>Read whole library</b> once to list all your photos, videos and albums.
+      After that, <b>Sync now</b> picks up changes in seconds.</p>
+    <p>Photos and albums other people shared with you are left out.</p>
+    <p>Don't close the browser the app opens while it's reading.</p>
   </aside>
   </div>
 </main>
@@ -109,7 +95,6 @@ let runStarted = null;  // the running scrape's start time, for the timer; null 
 let scrapeRunning = false;  // the tabs are off while a run is going
 let selected = null;  // the selected account's entry from /api/profiles
 let accountsTimer = null;
-let testRunning = null;  // name of the account whose Test was clicked; its result is shown when done
 
 // ticks every second between status checks
 setInterval(() => { if (runStarted) runningTimer.textContent = formatElapsed(runStarted); }, 1000);
@@ -117,9 +102,8 @@ setInterval(() => { if (runStarted) runningTimer.textContent = formatElapsed(run
 const BUSY_TEXT = {
   "login": "Logging in, see the new window",
   "checking": "Checking login...",
-  "testing": "Testing...",
   "scraping": "Reading library...",
-  "getting changes": "Updating...",
+  "getting changes": "Syncing...",
 };
 
 // What to call an account that hasn't been logged in yet
@@ -137,38 +121,28 @@ async function refreshAccounts() {
   tabs.innerHTML = list.map(p => `
     <button data-name="${escapeHtml(p.name)}" class="${p === selected ? "selected" : ""}" ${off}>
       ${escapeHtml(label(p))}${p.logged_in ? "" : '<span class="sub">Not logged in</span>'}</button>`).join("")
-    + `<button class="add" id="add-btn" title="Add a Google account" ${off}>+</button>`;
+    + `<button class="${list.length ? "add" : ""}" id="add-btn" title="Add a Google account" ${off}>${list.length ? "+" : "+ Add Google account"}</button>`;
 
   accountBar.hidden = !selected;
   scrapeActions.hidden = !selected?.logged_in;
   if (!selected) {
-    showMessage("Click + to add your Google account.");
+    showMessage("");
   } else {
     const p = selected;
     accountState.innerHTML = p.busy ? `<span class="muted">${BUSY_TEXT[p.busy] ?? escapeHtml(p.busy)}</span>`
-      : p.logged_in ? `<span class="ok">Logged in</span> <span class="muted small">· checked ${formatTime(p.last_checked)}</span>`
+      : p.logged_in ? `<span class="ok">Logged in</span>`
       : `<span class="bad">Not logged in</span>${p.error ? ` <span class="bad small">· ${escapeHtml(p.error)}</span>` : ""}`;
     for (const btn of accountBar.querySelectorAll("button")) btn.disabled = !!p.busy;
-    accountBar.querySelector('[data-action="login"]').className = p.logged_in ? "" : "primary";
-  }
-  if (testRunning && list.find(p => p.name === testRunning)?.busy !== "testing") {
-    showTestResult(list.find(p => p.name === testRunning));
-    testRunning = null;
+    // only needed when Google has logged the account out; a run notices that
+    const loginBtn = accountBar.querySelector('[data-action="login"]');
+    loginBtn.hidden = p.logged_in;
+    loginBtn.className = "primary";
   }
   // keep refreshing while a window is open so the result shows up
   clearTimeout(accountsTimer);
   if (list.some(p => p.busy && !(p.busy in { "scraping": 1, "getting changes": 1 }))) {
     accountsTimer = setTimeout(() => refreshAccounts().then(refreshScrape).catch(err => showMessage(err.message, true)), 2000);
   }
-}
-
-// Shows the result of a Test button run in the message line
-function showTestResult(p) {
-  const t = p?.test;
-  if (!t) return;
-  if (!t.ok) return showMessage(`Test failed: ${t.error}`, true);
-  if (t.webdriver) return showMessage(`Test partly passed: the app can read ${t.account}, but Google can tell it's an app.`, true);
-  showMessage(`Test passed: the app can read Google Photos for ${t.account}.`);
 }
 
 tabs.addEventListener("click", async (e) => {
@@ -198,13 +172,6 @@ accountBar.addEventListener("click", async (e) => {
     if (btn.dataset.action === "login") {
       await api("POST", `${url}/login`);
       showMessage("A new window is opening. Follow the instructions there.");
-    } else if (btn.dataset.action === "check") {
-      await api("POST", `${url}/check`);
-      showMessage("");
-    } else if (btn.dataset.action === "test") {
-      await api("POST", `${url}/test`);
-      testRunning = selected.name;
-      showMessage("Opening Google Photos to test...");
     } else if (btn.dataset.action === "delete") {
       if (!confirm(`Remove ${label(selected)} from the app? The app logs out of it. Its photo list stays.`)) return;
       await api("DELETE", url);
@@ -224,19 +191,21 @@ function formatElapsed(startIso, endIso) {
   return [h && `${h} h`, (h || m) && `${m} min`, `${s} s`].filter(Boolean).join(" ");
 }
 
-// e.g. "Last read of whole library: finished Oct 28, 2:05 PM · 52,310 items · took 1 h 3 min"
+// e.g. "Last read of whole library finished Oct 28, 2:05 PM · 52,310 items · took 1 h 3 min"
+// or "Last sync failed Nov 16, 5:26 PM: The account wasn't logged in."
 function runSummary(run) {
   if (!run) return "";
-  const kind = run.kind === "changes" ? "Last update" : "Last read of whole library";
-  const what = { done: "finished", stopped: "stopped", failed: "failed", running: "interrupted" }[run.status] ?? run.status;
-  const counted = run.kind === "changes" ? "added, edited or deleted" : "items";
-  const parts = [`${what} ${formatTime(run.finished ?? run.started)}`, `${formatCount(run.items_seen)} ${counted}`];
+  const kind = { changes: "Last sync", albums: "Last read of albums" }[run.kind] ?? "Last read of whole library";
+  const what = { done: "finished", stopped: "stopped", failed: "failed", running: "was interrupted" }[run.status] ?? run.status;
+  const when = `${kind} ${what} ${formatTime(run.finished ?? run.started)}`;
+  if (run.error) return `<p class="${run.status === "failed" ? "bad" : "muted"}">${when}: ${escapeHtml(run.error)}</p>`;
+  const counted = { changes: "added, edited or deleted", albums: "albums" }[run.kind] ?? "items";
+  const parts = [when, `${formatCount(run.items_seen)} ${counted}`];
   if (run.finished) parts.push(`took ${formatElapsed(run.started, run.finished)}`);
-  const err = run.error ? `<div class="bad">${escapeHtml(run.error)}</div>` : "";
-  return `<p class="muted">${kind}: ${parts.join(" · ")}${err}</p>`;
+  return `<p class="muted">${parts.join(" · ")}</p>`;
 }
 
-// what the last read of the whole library found that "Update" had missed
+// what the last read of the whole library found that "Sync now" had missed
 function deltaCheck(check) {
   if (!check) return "";
   const c = check.counts;
@@ -244,7 +213,7 @@ function deltaCheck(check) {
   if (!total) return "";
   const label = { new: "Added", changed: "Edited", removed: "Deleted" };
   return `
-    <details><summary>Reading the whole library caught ${formatCount(total)} items that Update had missed
+    <details><summary>Reading the whole library caught ${formatCount(total)} items that Sync now had missed
       (${c.new} added, ${c.changed} edited, ${c.removed} deleted). They're fixed now.</summary>
       <p class="muted small">This includes anything you changed in Google Photos while the library was being read.</p>
       <table>
@@ -263,11 +232,11 @@ function totalsTable(t) {
   if (!t) return "";
   return `
     <table style="margin-top: 16px">
-      <thead><tr><th>Account</th><th class="num">Photos</th><th class="num">Videos</th>
+      <thead><tr><th>Account</th><th class="num">Photos</th><th class="num">Videos</th><th class="num">Albums</th>
         <th class="num hide-small">Count toward storage</th><th class="num hide-small">Deleted</th>
-        <th class="hide-small">Last updated</th></tr></thead>
+        <th class="hide-small">Last synced</th></tr></thead>
       <tbody>
-        <tr><td>${escapeHtml(t.account)}</td><td class="num">${formatCount(t.photos)}</td><td class="num">${formatCount(t.videos)}</td>
+        <tr><td>${escapeHtml(t.account)}</td><td class="num">${formatCount(t.photos)}</td><td class="num">${formatCount(t.videos)}</td><td class="num">${formatCount(t.albums)}</td>
           <td class="num hide-small">${formatCount(t.takes_up_space)}</td><td class="num hide-small">${formatCount(t.removed)}</td>
           <td class="hide-small">${t.delta_token_issued ? formatTime(t.delta_token_issued) : '<span class="muted">Never</span>'}</td></tr>
       </tbody>
@@ -283,28 +252,22 @@ async function refreshScrape() {
     ? `Picks up after the ${formatCount(s.resumable)} items read last time.` : "";
   // no delta token until the first full scrape finishes
   changesBtn.disabled = s.running || waiting || !s.delta_token_issued;
-  changesBtn.title = s.delta_token_issued ? "" : "Read the whole library once first.";
-  document.getElementById("changes-since").innerHTML = s.delta_token_issued
-    ? `Gets changes since ${formatTime(s.delta_token_issued)}` : "";
+  changesBtn.title = s.delta_token_issued
+    ? `Gets changes since ${formatTime(s.delta_token_issued)}` : "Read the whole library once first.";
   rateLimit.hidden = !waiting || s.running;
   rateLimit.textContent = waiting ? `Google asked the app to slow down. Try again after ${formatTime(s.rate_limited_until)}.` : "";
+  // a run that just ended may have found the account logged out
+  if (scrapeRunning && !s.running) refreshAccounts().catch(err => showMessage(err.message, true));
   scrapeRunning = s.running;
   for (const tab of tabs.querySelectorAll("button")) tab.disabled = s.running;
+  for (const btn of accountBar.querySelectorAll("button")) btn.disabled = s.running || !!selected?.busy;
   clearTimeout(scrapeTimer);
   const p = s.progress;
   running.hidden = !s.running;
   stopBtn.disabled = s.stopping;
   runStarted = s.running ? p?.started : null;
   if (s.running) {
-    // e.g. "4,863 of about 17,100 items (28%) · read from today back to Jan 13, 2015"
-    const count = p?.expected
-      ? `${formatCount(p.items)} of about ${formatCount(p.expected)} items (${Math.min(99, Math.floor(100 * p.items / p.expected))}%)`
-      : `${formatCount(p?.items)} items`;
-    const where = p?.archive ? " · now reading archived items"
-      : p?.reached_date ? ` · read from today back to ${formatDate(p.reached_date)}` : "";
-    runningText.textContent = s.stopping ? "Stopping..."
-      : p?.kind === "changes" ? "Updating..."
-      : count + where;
+    runningText.textContent = progressText(s);
     runningTimer.textContent = runStarted ? formatElapsed(runStarted) : "";
   }
   runStatus.innerHTML = s.running ? "" : runSummary(s.last_run) + deltaCheck(s.delta_check);

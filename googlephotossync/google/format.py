@@ -178,6 +178,7 @@ class Album:
     item_count: int | None
     is_shared: bool
     auth_key: str | None  # needed to list items in shared albums
+    modified: datetime | None  # when the album last changed; its items need reading again after this
 
 
 @dataclass
@@ -306,6 +307,7 @@ def _parse_album(raw) -> Album:
         item_count=_get(info, 3),
         is_shared=bool(_get(info, 4)),
         auth_key=_get(info, 5),
+        modified=_from_ms(_get(info, 2, 9)),
     )
 
 

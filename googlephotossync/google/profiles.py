@@ -44,6 +44,7 @@ PHOTOS_URL = "https://photos.google.com/"
 # so start at the login page; Google skips it and goes on to Photos if already logged in.
 LOGIN_URL = "https://accounts.google.com/ServiceLogin?continue=https://photos.google.com/"
 LOGIN_HELP_URL = f"{SERVER_URL}/login-help"  # our instructions page; ?profile=<name> is added
+RUN_NOTICE_URL = f"{SERVER_URL}/static/run-window.html"  # shown in the window during a run
 LOGIN_DONE_SECONDS = 5  # how long the instructions page shows "logged in" before Chrome closes
 CHECK_TIMEOUT_MS = 60 * 1000
 # Reads the logged-in account from the page; it only exists once signed in
@@ -118,7 +119,7 @@ def _name_after_account(name: str) -> None:
 def delete_profile(name: str) -> None:
     folder = _existing_profile_dir(name)
     if name in _busy:
-        raise RuntimeError("Close this account's window first.")
+        raise RuntimeError("Wait for this account to finish.")
     shutil.rmtree(folder)
 
     settings = load_settings()
@@ -137,16 +138,6 @@ def select_profile(name: str) -> None:
 def start_login(name: str) -> None:
     """Open plain Chrome on our login instructions page and wait for the user to log in to Google."""
     run_in_background(name, "login", _login_worker)
-
-
-def start_check(name: str) -> None:
-    """Open the profile with Playwright and see whether Google Photos loads logged in."""
-    run_in_background(name, "checking", _check_worker)
-
-
-def start_test(name: str) -> None:
-    """Open Google Photos with the profile and run test JavaScript in the page."""
-    run_in_background(name, "testing", _test_worker)
 
 
 def get_account(name: str | None) -> str | None:
@@ -273,12 +264,37 @@ def launch_profile(playwright: Playwright, name: str) -> BrowserContext:
     return browser
 
 
+class LoggedOutError(Exception):
+    """Google Photos didn't load logged in."""
+
+
 def open_photos_page(browser: BrowserContext) -> Page:
-    """Go to Google Photos in the browser's first tab and wait until it's loaded and logged in."""
+    """Go to Google Photos in the browser's first tab and wait until it's loaded and logged in.
+    Raises LoggedOutError if Google sends it to a login page instead."""
     page = browser.pages[0] if browser.pages else browser.new_page()
     page.goto(PHOTOS_URL)
-    page.wait_for_function(READ_ACCOUNT_JS, arg=PAGE_DATA_ACCOUNT, timeout=CHECK_TIMEOUT_MS)
+    # logged-out visits get redirected away from photos.google.com
+    page.wait_for_function(f"key => location.hostname !== 'photos.google.com' || ({READ_ACCOUNT_JS})(key)",
+                           arg=PAGE_DATA_ACCOUNT, timeout=CHECK_TIMEOUT_MS)
+    if not page.evaluate(READ_ACCOUNT_JS, PAGE_DATA_ACCOUNT):
+        raise LoggedOutError("The account wasn't logged in.")
     return page
+
+
+def note_login(name: str, account: str | None, error: str | None = None) -> None:
+    """A run found the profile logged in as `account`, or logged out (account None)."""
+    _save_result(name, logged_in=bool(account), account=account, error=None if account else error)
+
+
+def show_run_notice(browser: BrowserContext) -> None:
+    """Open our "don't close this window" page in a new tab in front of the Google Photos tab,
+    which keeps working behind it."""
+    try:
+        notice = browser.new_page()
+        notice.goto(RUN_NOTICE_URL)
+        notice.bring_to_front()
+    except PlaywrightError:
+        pass  # only a notice; the run works without it
 
 
 def _check_worker(name: str) -> None:
@@ -308,45 +324,6 @@ def _check_worker(name: str) -> None:
         _save_result(name, logged_in=True, account=account)
     else:
         _save_result(name, logged_in=False, error="Click Log in.")
-
-
-# Shows a banner on the page and returns a few values read from it
-TEST_JS = """
-accountKey => {
-    const banner = document.createElement("div");
-    banner.textContent = "GooglePhotosSync: JavaScript injected";
-    banner.style.cssText = "position:fixed;top:0;left:0;right:0;z-index:99999;" +
-        "padding:8px;background:#1a7f37;color:#fff;font:16px sans-serif;text-align:center";
-    document.body.appendChild(banner);
-    return {
-        title: document.title,
-        account: window.WIZ_global_data?.[accountKey] ?? null,
-        url: location.href,
-        webdriver: navigator.webdriver,  // should be false; true means automation is visible
-    };
-}
-"""
-TEST_BANNER_SECONDS = 5
-
-
-def _test_worker(name: str) -> None:
-    info = _read_info(name)
-    try:
-        with sync_playwright() as p:
-            browser = launch_profile(p, name)
-            try:
-                page = open_photos_page(browser)
-                info["test"] = {"ok": True, **page.evaluate(TEST_JS, PAGE_DATA_ACCOUNT)}
-                page.wait_for_timeout(TEST_BANNER_SECONDS * 1000)  # time to see the banner
-            finally:
-                try:
-                    browser.close()
-                except PlaywrightError:
-                    pass  # user already closed the window
-    except PlaywrightError as e:
-        info["test"] = {"ok": False, "error": _describe_error(e)}
-    info["test"]["ran_at"] = datetime.now().isoformat(timespec="seconds")
-    _write_info(name, info)
 
 
 def _save_result(name: str, logged_in: bool, account: str | None = None, error: str | None = None) -> None:

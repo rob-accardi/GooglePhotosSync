@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Don't close this browser</title>
+<style>
+  :root {
+    --bg: #ffffff; --fg: #1f2328; --muted: #656d76; --border: #d0d7de;
+    --accent: #0969da; --ok: #1a7f37; --bad: #cf222e;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0d1117; --fg: #e6edf3; --muted: #8d96a0; --border: #30363d;
+      --accent: #4493f8; --ok: #3fb950; --bad: #f85149;
+    }
+  }
+  body { background: var(--bg); color: var(--fg); font: 16px/1.6 system-ui, sans-serif; margin: 0; padding: 32px 16px; }
+  main { max-width: 640px; margin: 0 auto; }
+  h1 { font-size: 24px; margin: 0 0 4px; color: var(--bad); }
+  .muted { color: var(--muted); } .ok { color: var(--ok); }
+  #progress { margin-top: 24px; font-size: 18px; min-height: 1.6em; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Don't close this browser</h1>
+  <p id="what">The app is using this browser to read Google Photos. Closing it stops the read.</p>
+  <p class="muted">You can minimize it. It closes by itself when the read is done. Closing just this tab is fine.</p>
+  <div id="progress"></div>
+</main>
+
+<script src="/static/common.js"></script>
+<script>
+const TASK = { full: "Reading your whole library", changes: "Syncing" };
+const progress = document.getElementById("progress");
+let timer = null;
+
+async function refresh() {
+  try {
+    const s = await api("GET", "/api/scrape");
+    if (s.running) {
+      document.getElementById("what").textContent =
+        `${TASK[s.progress?.kind] ?? "Reading Google Photos"}. The app is using this browser to do it. Closing it stops the read.`;
+      progress.textContent = progressText(s);
+    }
+  } catch {
+    // the app's server is restarting; try again
+  }
+  timer = setTimeout(refresh, 2000);
+}
+refresh();
+// Chrome slows timers in background tabs, so update right away when this tab is shown
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible") { clearTimeout(timer); refresh(); }
+});
+</script>
+</body>
+</html>

@@ -39,3 +39,21 @@ function formatDate(isoDate) {
 function formatCount(n) {
   return (n ?? 0).toLocaleString();
 }
+
+// What a running read is doing, from /api/scrape, e.g.
+// "4,863 of about 17,100 items (28%) · read from today back to Jan 13, 2015" or "Album 9 of 442"
+function progressText(s) {
+  const p = s.progress;
+  if (s.stopping) return "Stopping...";
+  if (p?.phase === "albums") {
+    return p.albums_total == null ? "Reading list of albums..."
+      : `Album ${formatCount(Math.min(p.albums_done + 1, p.albums_total))} of ${formatCount(p.albums_total)}`;
+  }
+  if (p?.kind === "changes") return "Syncing...";
+  const count = p?.expected
+    ? `${formatCount(p.items)} of about ${formatCount(p.expected)} items (${Math.min(99, Math.floor(100 * p.items / p.expected))}%)`
+    : `${formatCount(p?.items)} items`;
+  const where = p?.archive ? " · now reading archived items"
+    : p?.reached_date ? ` · read from today back to ${formatDate(p.reached_date)}` : "";
+  return count + where;
+}

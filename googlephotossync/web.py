@@ -15,6 +15,17 @@ STATIC_DIR = Path(__file__).parent / "static"
 TERMS_VERSION = 1
 
 app = FastAPI(title="GooglePhotosSync")
+
+
+@app.middleware("http")
+async def no_stale_pages(request, call_next):
+    """Make the browser check for a newer copy of each page file, so it never runs old code."""
+    response = await call_next(request)
+    if not request.url.path.startswith("/api/"):
+        response.headers["Cache-Control"] = "no-cache"
+    return response
+
+
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")  # style.css, common.js
 
 
@@ -80,16 +91,6 @@ def add_profile():
 @app.post("/api/profiles/{name}/login", dependencies=_GOOGLE)
 def log_in(name: str):
     _run(profiles.start_login, name)
-
-
-@app.post("/api/profiles/{name}/check", dependencies=_GOOGLE)
-def check_login(name: str):
-    _run(profiles.start_check, name)
-
-
-@app.post("/api/profiles/{name}/test", dependencies=_GOOGLE)
-def test_profile(name: str):
-    _run(profiles.start_test, name)
 
 
 @app.post("/api/profiles/{name}/select")

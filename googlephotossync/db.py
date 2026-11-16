@@ -5,7 +5,7 @@ import sqlite3
 from contextlib import closing
 from datetime import datetime, timedelta
 
-from .google.format import CHANGES_FIELDS, GoogleItem
+from .google.format import CHANGES_FIELDS, Album, GoogleItem
 from .settings import DATA_DIR, ensure_data_dir
 
 DB_FILE = DATA_DIR / "library.db"
@@ -90,6 +90,33 @@ CREATE TABLE IF NOT EXISTS delta_misses (
     details     TEXT               -- for changed: which fields, with database and Google values
 );
 
+CREATE TABLE IF NOT EXISTS albums (
+    account     TEXT NOT NULL,
+    media_key   TEXT NOT NULL,  -- Google's ID for the album
+    title       TEXT,
+    item_count  INTEGER,        -- how many of the user's own items it holds
+    is_shared   INTEGER,        -- 1/0
+    is_mine     INTEGER,        -- 0 for an album shared with the user (none of their items in it);
+                                -- kept only so the next run can skip it, never shown
+    modified    TEXT,           -- when Google says the album last changed
+    first_seen  TEXT NOT NULL,
+    last_seen   TEXT NOT NULL,
+    items_read  TEXT,           -- when album_items was last filled for it
+    removed     TEXT,           -- when we learned it was deleted; NULL if still there
+    PRIMARY KEY (account, media_key)
+);
+
+-- Which items are in which album. An item can be in many albums.
+-- Only the user's own items (ones in google_items); other people's are left out.
+CREATE TABLE IF NOT EXISTS album_items (
+    account     TEXT NOT NULL,
+    album_key   TEXT NOT NULL,  -- albums.media_key
+    media_key   TEXT NOT NULL,  -- google_items.media_key
+    position    INTEGER,        -- order within the album, from 0
+    PRIMARY KEY (account, album_key, media_key)
+);
+CREATE INDEX IF NOT EXISTS album_items_by_item ON album_items (account, media_key);
+
 -- The gJL1hd delta token for each account: send it to get changes made after it was issued
 CREATE TABLE IF NOT EXISTS delta_tokens (
     account     TEXT PRIMARY KEY,
@@ -130,6 +157,11 @@ def _update_old_tables(conn: sqlite3.Connection) -> None:
                    "new_token TEXT", "token_issued TEXT"):
         if column.split()[0] not in run_columns:
             conn.execute(f"ALTER TABLE scrape_runs ADD COLUMN {column}")
+    album_columns = _columns(conn, "albums")
+    for column in ("is_mine INTEGER", "modified TEXT"):
+        if column.split()[0] not in album_columns:
+            conn.execute(f"ALTER TABLE albums ADD COLUMN {column}")
+    conn.execute("UPDATE albums SET is_mine = 1 WHERE is_mine IS NULL")  # only the user's own were saved before
     old = [c for c in ("raw_library", "raw_details", "is_archived", "is_favorite") if c in item_columns]
     for column in old:
         conn.execute(f"ALTER TABLE google_items DROP COLUMN {column}")
@@ -189,6 +221,60 @@ def mark_unseen_removed(conn: sqlite3.Connection, account: str, since: str) -> l
     with conn:
         conn.execute(f"UPDATE google_items SET removed = ? WHERE {where}", (_now(), account, since))
     return keys
+
+
+def library_ids(conn: sqlite3.Connection, account: str) -> tuple[set[str], dict[str, str]]:
+    """For every item in the account's library (not removed): the set of IDs, and each
+    dedup key mapped to the ID. Items in albums can have their own IDs, so they're
+    matched to the library by dedup key."""
+    rows = conn.execute("SELECT media_key, dedup_key FROM google_items WHERE account = ? AND removed IS NULL",
+                        (account,)).fetchall()
+    return {r["media_key"] for r in rows}, {r["dedup_key"]: r["media_key"] for r in rows if r["dedup_key"]}
+
+
+def album_states(conn: sqlite3.Connection, account: str) -> dict[str, sqlite3.Row]:
+    """The account's saved albums by ID, with when Google said each last changed."""
+    return {row["media_key"]: row for row in conn.execute(
+        "SELECT media_key, modified, items_read FROM albums WHERE account = ?", (account,))}
+
+
+def touch_album(conn: sqlite3.Connection, account: str, album: Album) -> None:
+    """The album is unchanged since its items were read: only note it's still there."""
+    with conn:
+        conn.execute("UPDATE albums SET title = ?, is_shared = ?, last_seen = ?, removed = NULL "
+                     "WHERE account = ? AND media_key = ?",
+                     (album.title, int(album.is_shared), _now(), account, album.media_key))
+
+
+def save_album(conn: sqlite3.Connection, account: str, album: Album, media_keys: list[str], is_mine: bool) -> None:
+    """Add or update the album and replace its item list with `media_keys`, in album order."""
+    now = _now()
+    modified = album.modified.isoformat() if album.modified else None
+    with conn:
+        conn.execute(
+            "INSERT INTO albums (account, media_key, title, item_count, is_shared, is_mine, modified, "
+            "first_seen, last_seen, items_read) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT (account, media_key) DO UPDATE SET title = excluded.title, "
+            "item_count = excluded.item_count, is_shared = excluded.is_shared, is_mine = excluded.is_mine, "
+            "modified = excluded.modified, last_seen = excluded.last_seen, items_read = excluded.items_read, "
+            "removed = NULL",
+            (account, album.media_key, album.title, len(media_keys), int(album.is_shared), int(is_mine), modified,
+             now, now, now),
+        )
+        conn.execute("DELETE FROM album_items WHERE account = ? AND album_key = ?", (account, album.media_key))
+        conn.executemany(
+            "INSERT OR IGNORE INTO album_items (account, album_key, media_key, position) VALUES (?, ?, ?, ?)",
+            [(account, album.media_key, key, i) for i, key in enumerate(media_keys)],
+        )
+
+
+def mark_unseen_albums_removed(conn: sqlite3.Connection, account: str, since: str) -> None:
+    """After reading the whole albums list: mark albums it didn't have as removed and drop their item lists."""
+    where = "account = ? AND last_seen < ? AND removed IS NULL"
+    with conn:
+        conn.execute(f"DELETE FROM album_items WHERE account = ? AND album_key IN "
+                     f"(SELECT media_key FROM albums WHERE {where})", (account, account, since))
+        conn.execute(f"UPDATE albums SET removed = ? WHERE {where}", (_now(), account, since))
 
 
 def find_delta_misses(conn: sqlite3.Connection, account: str, items: list[GoogleItem]) -> list[dict]:
@@ -372,7 +458,8 @@ def account_totals(account: str | None) -> dict | None:
                    SUM(removed IS NULL AND kind = 'photo') AS photos,
                    SUM(removed IS NULL AND takes_up_space = 1) AS takes_up_space,
                    SUM(removed IS NOT NULL) AS removed,
-                   t.issued AS delta_token_issued
+                   t.issued AS delta_token_issued,
+                   (SELECT COUNT(*) FROM albums a WHERE a.account = i.account AND a.removed IS NULL AND a.is_mine = 1) AS albums
             FROM google_items i LEFT JOIN delta_tokens t ON t.account = i.account
             WHERE i.account = ? GROUP BY i.account
         """, (account,)).fetchone()

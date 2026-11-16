@@ -8,6 +8,9 @@ delta token, saved when the scrape finishes.
 Get changes: sends the saved delta token to get only items added, changed or trashed
 since it was issued, then saves the new delta token.
 
+Albums: reads the albums list, then every album's items, to record which items are in
+which albums. "Get changes" doesn't report album changes, so this is a separate run.
+
 Requests are sent one at a time with pauses between them (see client.py) so the
 traffic looks like normal use of the website.
 
@@ -26,9 +29,11 @@ from playwright.sync_api import sync_playwright
 from .. import db
 from . import format as gf
 from . import profiles
-from .client import GooglePhotosClient, GoogleRequestError, RateLimitedError
+from .client import GooglePhotosClient, GoogleRequestError, RateLimitedError, WindowClosedError
 from ..settings import load_settings
 
+WINDOW_CLOSED_MESSAGE = "The app's browser was closed, so it stopped."
+# "changes" is the Sync now run. Both runs read changed albums after the library.
 _RUN_TASKS = {"full": "scraping", "changes": "getting changes"}  # busy labels shown per profile
 _stop_requested = threading.Event()
 _progress: dict = {}  # how far the current run has got, for the web page
@@ -109,7 +114,9 @@ def _worker(name: str, kind: str) -> None:
                 browser = profiles.launch_profile(p, name)
                 try:
                     page = profiles.open_photos_page(browser)
+                    profiles.show_run_notice(browser)
                     account = page.evaluate(profiles.READ_ACCOUNT_JS, gf.PAGE_DATA_ACCOUNT)
+                    profiles.note_login(name, account)
                     db.update_run(conn, run_id, account=account)
                     # the profile may be logged in to a different account than last noted
                     if until := db.rate_limited_until(account):
@@ -118,8 +125,13 @@ def _worker(name: str, kind: str) -> None:
                         page, lambda details: db.log_request_error(conn, run_id, account, details))
                     if kind == "full":
                         status = _full_scrape(conn, run_id, account, client)
+                        if status == "done":
+                            # the library part is finished; a later full scrape mustn't resume it
+                            db.update_run(conn, run_id, library_source=None)
                     else:
                         status, error = _get_changes(conn, run_id, account, client)
+                    if status == "done":
+                        status = _albums_scrape(conn, account, client)
                 finally:
                     try:
                         browser.close()
@@ -130,7 +142,17 @@ def _worker(name: str, kind: str) -> None:
         except RateLimitedError as e:
             until = db.record_rate_limit(conn, account, e.retry_after_seconds)
             error = _wait_message(until)
-        except (PlaywrightError, GoogleRequestError, NoDeltaTokenError, RateLimitWaitError) as e:
+        except profiles.LoggedOutError as e:
+            error = str(e)
+            profiles.note_login(name, None)  # the account bar then shows Not logged in and Log in
+        except WindowClosedError:
+            status, error = "stopped", WINDOW_CLOSED_MESSAGE
+        except PlaywrightError as e:
+            if "closed" in str(e):  # closed while opening Google Photos
+                status, error = "stopped", WINDOW_CLOSED_MESSAGE
+            else:
+                error = str(e).splitlines()[0]
+        except (GoogleRequestError, NoDeltaTokenError, RateLimitWaitError) as e:
             error = str(e).splitlines()[0]
         finally:
             db.update_run(conn, run_id, status=status, error=error)
@@ -231,6 +253,63 @@ def _get_changes(conn, run_id: int, account: str, client: GooglePhotosClient) ->
     if changes.delta_token:
         db.save_delta_token(conn, account, changes.delta_token, token_issued)
     return "done", None
+
+
+def _albums_scrape(conn, account: str, client: GooglePhotosClient) -> str:
+    """Save every album and the items in it; returns "done", or "stopped" if the user stopped it.
+    Reads the whole albums list first, then the items of each album that changed since its
+    items were last read. A stopped run keeps the albums it finished; the rest keep their
+    item lists from the last run.
+
+    Only the user's own items are kept: items not in their library (other people's photos
+    in shared albums) are left out, and an album with none of the user's items (one shared
+    with them) is marked not theirs."""
+    if not db.get_delta_token(conn, account):
+        raise NoDeltaTokenError("Read the whole library once before reading albums.")
+    _progress["phase"] = "albums"
+    started = _now()
+    albums: list[gf.Album] = []
+    page_id = None
+    while True:
+        if _stop_requested.is_set():
+            return "stopped"
+        page = client.get_albums_page(page_id)
+        albums += page.items
+        page_id = page.next_page_id
+        if not page_id:
+            break
+    _progress.update(albums_total=len(albums), albums_done=0,
+                     expected=sum(a.item_count or 0 for a in albums) or None)
+
+    library, by_dedup_key = db.library_ids(conn, account)
+    saved = db.album_states(conn, account)
+    for album in albums:
+        old = saved.get(album.media_key)
+        if old and old["items_read"] and album.modified and old["modified"] == album.modified.isoformat():
+            db.touch_album(conn, account, album)  # unchanged since last read; skip its items
+            _progress["albums_done"] += 1
+            continue
+        keys: list[str] = []
+        page_id = None
+        while True:
+            if _stop_requested.is_set():
+                return "stopped"
+            page = client.get_album_items_page(album, page_id)
+            for item in page.items:
+                # the item's ID in the library; items not in it (other people's) are left out
+                key = item.media_key if item.media_key in library else by_dedup_key.get(item.dedup_key)
+                if key:
+                    keys.append(key)
+            _progress["items"] += len(page.items)
+            page_id = page.next_page_id
+            if not page_id:
+                break
+        _progress["albums_done"] += 1
+        # an album with none of the user's items was shared with them; empty albums are the user's own
+        db.save_album(conn, account, album, keys, is_mine=bool(keys) or not album.item_count)
+    # every album was read, so saved albums not seen this time were deleted
+    db.mark_unseen_albums_removed(conn, account, started)
+    return "done"
 
 
 def _wait_message(until: str) -> str:

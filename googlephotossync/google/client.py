@@ -77,6 +77,10 @@ class RateLimitedError(GoogleRequestError):
         self.retry_after_seconds = retry_after_seconds  # from Google's Retry-After header, if sent
 
 
+class WindowClosedError(Exception):
+    """The window (or its Google Photos tab) was closed, so no more requests can be sent."""
+
+
 class _HttpError(Exception):
     def __init__(self, response: dict):
         super().__init__(f"HTTP {response['status']} {response['statusText']}".strip())
@@ -136,6 +140,8 @@ class GooglePhotosClient:
                     raise _HttpError(response)
                 return gf.parse_batchexecute_response(response["text"], rpcid)
             except (PlaywrightError, ValueError, _HttpError) as e:
+                if self._page.is_closed():
+                    raise WindowClosedError() from e  # not a Google problem; retrying can't help
                 retry_after = _retry_after_seconds(response)
                 self._log_error(self._error_details(rpcid, attempt, e, response, retry_after))
                 if response and response["status"] == 429:
