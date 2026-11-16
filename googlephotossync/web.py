@@ -3,11 +3,12 @@
 from datetime import datetime
 from pathlib import Path
 
-from fastapi import Depends, FastAPI, HTTPException
+from fastapi import Body, Depends, FastAPI, HTTPException
 from fastapi.responses import FileResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
 from .google import profiles, scrape
+from .local import folders, scan as local_scan
 from .settings import load_settings, save_settings
 
 STATIC_DIR = Path(__file__).parent / "static"
@@ -121,6 +122,37 @@ def run_get_changes():
 @app.post("/api/scrape/stop")
 def stop_scrape():
     scrape.stop()
+
+
+@app.get("/api/folders")
+def get_folders():
+    return folders.list_folders()
+
+
+@app.post("/api/folders/pick")
+def pick_folder():
+    """Opens the Windows folder picker on this computer and adds the chosen folder."""
+    return _run(folders.pick_folder)
+
+
+@app.post("/api/folders/remove")
+def remove_folder(path: str = Body(embed=True)):
+    _run(folders.remove_folder, path)
+
+
+@app.get("/api/local-scan")
+def get_local_scan():
+    return local_scan.status()
+
+
+@app.post("/api/local-scan/start")
+def start_local_scan():
+    _run(local_scan.start)
+
+
+@app.post("/api/local-scan/stop")
+def stop_local_scan():
+    local_scan.stop()
 
 
 def _run(action, *args):

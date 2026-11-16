@@ -8,7 +8,9 @@
 <style>
   #run-status p { margin: 12px 0; }
   #running { display: flex; align-items: center; gap: 10px; margin: 12px 0; flex-wrap: wrap; }
-  #running[hidden] { display: none; }
+  #running[hidden], .running[hidden] { display: none; }
+  .running { display: flex; align-items: center; gap: 10px; margin: 12px 0; flex-wrap: wrap; }
+  .running .timer { font-variant-numeric: tabular-nums; color: var(--muted); }
   #running-timer { font-variant-numeric: tabular-nums; color: var(--muted); }
   .spinner { width: 14px; height: 14px; border: 2px solid var(--border); border-top-color: var(--accent);
              border-radius: 50%; animation: spin .8s linear infinite; }
@@ -26,6 +28,8 @@
   /* the selected account's login status and buttons */
   #account-bar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 16px; }
   #account-bar .actions button { font-size: 13px; }
+  #folders td:last-child { width: 1%; }
+  #folders tr.missing td:first-child { color: var(--muted); }
   #scrape-actions[hidden], #account-bar[hidden], #account-bar button[hidden] { display: none; }
 </style>
 </head>
@@ -52,12 +56,12 @@
     </div>
     <div id="running" hidden>
       <span class="spinner"></span>
-      <span id="running-text"></span>
-      <span id="running-timer"></span>
       <button class="danger" id="stop-btn">
         <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><rect width="10" height="10" rx="1.5" fill="currentColor"/></svg>
         Stop
       </button>
+      <span id="running-timer"></span>
+      <span id="running-text"></span>
     </div>
     <div id="message"></div>
     <div id="rate-limit" class="bad" hidden></div>
@@ -71,6 +75,35 @@
       After that, <b>Sync now</b> picks up changes in seconds.</p>
     <p>Photos and albums other people shared with you are left out.</p>
     <p>Don't close the browser the app opens while it's reading.</p>
+  </aside>
+  </div>
+
+  <div class="row">
+  <section>
+    <div class="section-head"><h2>This computer</h2></div>
+    <table id="folders"></table>
+    <div class="actions" style="margin-top: 12px">
+      <button class="primary" id="scan-btn">Scan folders</button>
+      <button id="add-folder-btn">Add folder</button>
+    </div>
+    <div id="scan-running" class="running" hidden>
+      <span class="spinner"></span>
+      <button class="danger" id="scan-stop-btn">
+        <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><rect width="10" height="10" rx="1.5" fill="currentColor"/></svg>
+        Stop
+      </button>
+      <span id="scan-running-timer" class="timer"></span>
+      <span id="scan-running-text"></span>
+    </div>
+    <div id="folder-message"></div>
+    <div id="scan-status"></div>
+    <div id="scan-totals"></div>
+  </section>
+  <aside class="help">
+    <h3>This computer</h3>
+    <p>Add the folders that hold your photos and videos. Their subfolders are included.</p>
+    <p><b>Scan folders</b> lists every photo and video in them. The first scan reads each file's details;
+      later scans only read new or changed files.</p>
   </aside>
   </div>
 </main>
@@ -292,6 +325,139 @@ stopBtn.addEventListener("click", async () => {
   refreshScrape();
 });
 
+// --- This computer: folders to scan ---
+const foldersTable = document.getElementById("folders");
+const addFolderBtn = document.getElementById("add-folder-btn");
+const folderMessage = document.getElementById("folder-message");
+
+function showFolderMessage(text, isError) {
+  folderMessage.textContent = text || "";
+  folderMessage.className = isError ? "bad" : "muted";
+}
+
+async function refreshFolders() {
+  const list = await api("GET", "/api/folders");
+  foldersTable.innerHTML = list.length ? list.map(f => `
+    <tr class="${f.found ? "" : "missing"}">
+      <td>${escapeHtml(f.path)}${f.found ? "" : ' <span class="bad small">· not found right now</span>'}</td>
+      <td><button data-path="${escapeHtml(f.path)}">Remove</button></td>
+    </tr>`).join("")
+    : '<tr><td class="muted">No folders yet.</td></tr>';
+}
+
+addFolderBtn.addEventListener("click", async () => {
+  addFolderBtn.disabled = true;
+  showFolderMessage("Choose a folder in the window that opened. It may be behind this one.");
+  try {
+    const { added } = await api("POST", "/api/folders/pick");
+    showFolderMessage(added ? `Added ${added}.` : "");
+  } catch (err) {
+    showFolderMessage(err.message, true);
+  }
+  addFolderBtn.disabled = false;
+  refreshFolders();
+});
+
+foldersTable.addEventListener("click", async (e) => {
+  const btn = e.target.closest("button[data-path]");
+  if (!btn) return;
+  try {
+    await api("POST", "/api/folders/remove", { path: btn.dataset.path });
+    showFolderMessage("");
+  } catch (err) {
+    showFolderMessage(err.message, true);
+  }
+  refreshFolders();
+});
+
+// --- This computer: scanning the folders ---
+const scanBtn = document.getElementById("scan-btn");
+const scanRunning = document.getElementById("scan-running");
+let scanTimer = null;
+let scanStarted = null;  // the running scan's start time, for the timer
+setInterval(() => {
+  if (scanStarted) document.getElementById("scan-running-timer").textContent = formatElapsed(scanStarted);
+}, 1000);
+
+// e.g. "Last scan finished Nov 16, 6:05 PM · 2,412 files · 2,412 read · 3 removed · took 1 min 4 s"
+function scanSummary(scan) {
+  if (!scan) return "";
+  const what = { done: "finished", stopped: "stopped", failed: "failed", running: "was interrupted" }[scan.status] ?? scan.status;
+  const when = `Last scan ${what} ${formatTime(scan.finished ?? scan.started)}`;
+  if (scan.error) return `<p class="bad">${when}: ${escapeHtml(scan.error)}</p>`;
+  const parts = [when, `${formatCount(scan.files_seen)} files`, `${formatCount(scan.details_read)} read`];
+  if (scan.removed) parts.push(`${formatCount(scan.removed)} removed`);
+  if (scan.finished) parts.push(`took ${formatElapsed(scan.started, scan.finished)}`);
+  return `<p class="muted">${parts.join(" · ")}</p>`;
+}
+
+function formatSize(bytes) {
+  if (!bytes) return "0 GB";
+  return bytes >= 1e12 ? `${(bytes / 1e12).toFixed(2)} TB` : `${(bytes / 1e9).toFixed(1)} GB`;
+}
+
+function scanTotals(t) {
+  if (!t || !(t.photos || t.videos)) return "";
+  return `
+    <table style="margin-top: 16px">
+      <thead><tr><th class="num">Photos</th><th class="num">Videos</th><th class="num">Size</th>
+        <th class="num">Unreadable</th></tr></thead>
+      <tbody><tr><td class="num">${formatCount(t.photos)}</td><td class="num">${formatCount(t.videos)}</td>
+        <td class="num">${formatSize(t.size)}</td><td class="num">${formatCount(t.unreadable)}</td></tr></tbody>
+    </table>`;
+}
+
+// files whose details Windows couldn't read, with why
+function unreadableList(files, totals) {
+  if (!files?.length) return "";
+  return `
+    <details style="margin-top: 12px"><summary>${formatCount(totals.unreadable)} files couldn't be read</summary>
+      <table>
+        <thead><tr><th>File</th><th>Why</th></tr></thead>
+        <tbody>${files.map(f => `<tr><td class="small">${escapeHtml(f.path)}</td>
+          <td class="small">${escapeHtml(f.details_error)}</td></tr>`).join("")}</tbody>
+      </table>
+      ${files.length < totals.unreadable ? `<p class="muted small">Showing the first ${files.length}.</p>` : ""}
+    </details>`;
+}
+
+async function refreshScan() {
+  const s = await api("GET", "/api/local-scan");
+  const p = s.progress;
+  scanBtn.disabled = s.running;
+  addFolderBtn.disabled = s.running;
+  for (const btn of foldersTable.querySelectorAll("button")) btn.disabled = s.running;
+  scanRunning.hidden = !s.running;
+  document.getElementById("scan-stop-btn").disabled = s.stopping;
+  scanStarted = s.running ? p?.started : null;
+  if (s.running) {
+    document.getElementById("scan-running-text").textContent = s.stopping ? "Stopping..."
+      : p.total == null ? `Listing files... ${p.folder ?? ""}`
+      : `${formatCount(p.files)} of ${formatCount(p.total)} files (${p.total ? Math.min(99, Math.floor(100 * p.files / p.total)) : 0}%)`
+        + ` · ${formatCount(p.details_read)} read · ${p.folder ?? ""}`;
+  }
+  document.getElementById("scan-status").innerHTML = s.running ? "" : scanSummary(s.last_scan);
+  document.getElementById("scan-totals").innerHTML = scanTotals(s.totals) + unreadableList(s.unreadable, s.totals);
+  clearTimeout(scanTimer);
+  if (s.running) scanTimer = setTimeout(refreshScan, 1000);
+}
+
+scanBtn.addEventListener("click", async () => {
+  try {
+    await api("POST", "/api/local-scan/start");
+    showFolderMessage("");
+  } catch (err) {
+    showFolderMessage(err.message, true);
+  }
+  refreshScan();
+});
+
+document.getElementById("scan-stop-btn").addEventListener("click", async () => {
+  await api("POST", "/api/local-scan/stop");
+  refreshScan();
+});
+
+refreshFolders().then(refreshScan).catch(err => showFolderMessage(err.message, true));
 refreshAccounts()
   .then(refreshScrape)
   .catch(err => showMessage(err.message, true));

@@ -117,6 +117,43 @@ CREATE TABLE IF NOT EXISTS album_items (
 );
 CREATE INDEX IF NOT EXISTS album_items_by_item ON album_items (account, media_key);
 
+-- Photos and videos in the folders on each computer (see local/folders.py)
+CREATE TABLE IF NOT EXISTS local_files (
+    computer      TEXT NOT NULL,  -- computer name
+    path          TEXT NOT NULL,  -- full path
+    folder        TEXT NOT NULL,  -- the folder it's in
+    name          TEXT NOT NULL,  -- file name
+    kind          TEXT NOT NULL,  -- photo or video
+    size          INTEGER,        -- bytes
+    modified      TEXT,           -- date modified, ISO, UTC
+    -- Read through Windows (local/details.py); only re-read when size or date modified changes:
+    media_created TEXT,           -- ISO, UTC: "Media created" for videos, "Date taken" for photos
+    duration_ms   INTEGER,        -- videos only
+    video_format  TEXT,           -- e.g. HEVC, H264, MPG2
+    width         INTEGER,
+    height        INTEGER,
+    title         TEXT,
+    comment       TEXT,
+    details_read  TEXT,           -- when the above were read; NULL if not yet
+    details_error TEXT,           -- why Windows couldn't read them, if it couldn't
+    windows_user  TEXT,           -- who ran the scan that found it
+    first_seen    TEXT NOT NULL,
+    last_seen     TEXT NOT NULL,
+    PRIMARY KEY (computer, path)
+);
+
+CREATE TABLE IF NOT EXISTS local_scans (
+    id            INTEGER PRIMARY KEY,
+    computer      TEXT NOT NULL,
+    started       TEXT NOT NULL,
+    finished      TEXT,
+    status        TEXT NOT NULL,  -- running, done, stopped, failed
+    files_seen    INTEGER NOT NULL DEFAULT 0,
+    details_read  INTEGER NOT NULL DEFAULT 0,  -- files whose details were (re-)read
+    removed       INTEGER NOT NULL DEFAULT 0,  -- files gone since the last scan
+    error         TEXT
+);
+
 -- The gJL1hd delta token for each account: send it to get changes made after it was issued
 CREATE TABLE IF NOT EXISTS delta_tokens (
     account     TEXT PRIMARY KEY,
@@ -464,6 +501,72 @@ def account_totals(account: str | None) -> dict | None:
             WHERE i.account = ? GROUP BY i.account
         """, (account,)).fetchone()
         return dict(row) if row else None
+
+
+def local_file_states(conn: sqlite3.Connection, computer: str) -> dict[str, tuple]:
+    """For every saved file on the computer: path -> (size, modified, details_read)."""
+    return {r["path"]: (r["size"], r["modified"], r["details_read"]) for r in conn.execute(
+        "SELECT path, size, modified, details_read FROM local_files WHERE computer = ?", (computer,))}
+
+
+def save_local_files(conn: sqlite3.Connection, rows: list[dict]) -> None:
+    """Add or update files. A row with details_read None keeps the details already saved."""
+    now = _now()
+    base = ["computer", "path", "folder", "name", "kind", "size", "modified", "windows_user"]
+    details = ["media_created", "duration_ms", "video_format", "width", "height", "title", "comment",
+               "details_read", "details_error"]
+    columns = base + details + ["first_seen", "last_seen"]
+    sql = (f"INSERT INTO local_files ({', '.join(columns)}) VALUES ({', '.join(':' + c for c in columns)}) "
+           "ON CONFLICT (computer, path) DO UPDATE SET "
+           + ", ".join(f"{c} = excluded.{c}" for c in base[2:] + ["last_seen"])
+           + ", " + ", ".join(f"{c} = CASE WHEN excluded.details_read IS NULL THEN {c} ELSE excluded.{c} END"
+                              for c in details))
+    with conn:
+        conn.executemany(sql, [{**{c: None for c in details}, **row, "first_seen": now, "last_seen": now}
+                               for row in rows])
+
+
+def remove_local_files(conn: sqlite3.Connection, computer: str, paths: list[str]) -> None:
+    with conn:
+        conn.executemany("DELETE FROM local_files WHERE computer = ? AND path = ?", [(computer, p) for p in paths])
+
+
+def start_local_scan(conn: sqlite3.Connection, computer: str) -> int:
+    with conn:
+        return conn.execute("INSERT INTO local_scans (computer, started, status) VALUES (?, ?, 'running')",
+                            (computer, _now())).lastrowid
+
+
+def update_local_scan(conn: sqlite3.Connection, scan_id: int, **fields) -> None:
+    if fields.get("status") in ("done", "stopped", "failed"):
+        fields["finished"] = _now()
+    assignments = ", ".join(f"{name} = :{name}" for name in fields)
+    with conn:
+        conn.execute(f"UPDATE local_scans SET {assignments} WHERE id = :id", {**fields, "id": scan_id})
+
+
+def last_local_scan(computer: str) -> dict | None:
+    with closing(connect()) as conn:
+        row = conn.execute("SELECT * FROM local_scans WHERE computer = ? ORDER BY id DESC LIMIT 1",
+                           (computer,)).fetchone()
+    return dict(row) if row else None
+
+
+def local_totals(computer: str) -> dict:
+    with closing(connect()) as conn:
+        row = conn.execute("""
+            SELECT SUM(kind = 'photo') AS photos, SUM(kind = 'video') AS videos, SUM(size) AS size,
+                   SUM(details_error IS NOT NULL) AS unreadable
+            FROM local_files WHERE computer = ?""", (computer,)).fetchone()
+    return dict(row)
+
+
+def unreadable_local_files(computer: str, limit: int = 200) -> list[dict]:
+    """Files whose details Windows couldn't read, with why."""
+    with closing(connect()) as conn:
+        return [dict(r) for r in conn.execute(
+            "SELECT path, details_error FROM local_files WHERE computer = ? AND details_error IS NOT NULL "
+            "ORDER BY path LIMIT ?", (computer, limit))]
 
 
 def _now() -> str:

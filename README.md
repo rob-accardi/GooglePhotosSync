@@ -9,6 +9,12 @@ No Google API or OAuth is used.
 
 See [requirements.md](requirements.md) for the full feature list.
 
+## Windows only
+
+The app reads and writes the details of local photos and videos (length, format, "Media created",
+title and so on) through the Windows Property System, the same file properties Windows Explorer shows.
+So it only runs on Windows.
+
 ## Use at your own risk
 
 - This project is not made, endorsed or supported by Google.
