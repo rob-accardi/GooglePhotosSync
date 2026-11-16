@@ -6,8 +6,11 @@ The JavaScript only sends the request and passes Google's raw answer back to Pyt
 All decoding happens in format.py.
 """
 
+import email.utils
 import random
 import time
+from collections.abc import Callable
+from datetime import datetime
 
 from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import Page
@@ -19,6 +22,7 @@ RETRY_DELAY_SECONDS = 2  # multiplied by the attempt number
 # Wait before every request so the traffic stays slower than a person scrolling quickly.
 # Randomized so the requests don't arrive at a machine-like steady rhythm.
 PAUSE_SECONDS = (2.0, 3.0)
+ERROR_BODY_CHARS = 2000  # how much of a failed response to keep in the error log
 
 SEND_REQUEST_JS = """
 async ({ rpcid, payload, keys }) => {
@@ -42,8 +46,13 @@ async ({ rpcid, payload, keys }) => {
         body,
         credentials: "include",
     });
-    if (!response.ok) throw new Error(`HTTP ${response.status} ${response.statusText}`);
-    return await response.text();
+    // returned whatever the status, so Python can tell a 429 from other failures
+    return {
+        status: response.status,
+        statusText: response.statusText,
+        headers: Object.fromEntries(response.headers),
+        text: await response.text(),
+    };
 }
 """
 
@@ -59,11 +68,29 @@ class GoogleRequestError(Exception):
     """A request to Google Photos failed after all retries."""
 
 
+class RateLimitedError(GoogleRequestError):
+    """Google answered 429 Too Many Requests. Not retried: retrying while limited
+    only gets more 429s and may make the limit last longer."""
+
+    def __init__(self, message: str, retry_after_seconds: int | None):
+        super().__init__(message)
+        self.retry_after_seconds = retry_after_seconds  # from Google's Retry-After header, if sent
+
+
+class _HttpError(Exception):
+    def __init__(self, response: dict):
+        super().__init__(f"HTTP {response['status']} {response['statusText']}".strip())
+        self.response = response
+
+
 class GooglePhotosClient:
     """Sends requests to Google Photos through a logged-in Chrome tab and returns the decoded answers."""
 
-    def __init__(self, page: Page):
+    def __init__(self, page: Page, log_error: Callable[[dict], None] | None = None):
         self._page = page  # must be a logged-in Google Photos tab
+        # called with the details of every failed attempt, for the request_errors table
+        self._log_error = log_error or (lambda details: None)
+        self._sent: list[float] = []  # time.monotonic() of each request sent
 
     def get_library_page(self, page_id: str | None = None) -> gf.PageResponse[gf.GoogleItem]:
         return gf.parse_library_page(self._send(gf.RPC_LIBRARY_PAGE, gf.library_page_request(page_id)))
@@ -83,15 +110,56 @@ class GooglePhotosClient:
         return gf.parse_changes(self._send(gf.RPC_CHANGES, gf.changes_request(delta_token)))
 
     def _send(self, rpcid: str, payload: list):
-        """Send one request, retrying on failure (Google sometimes returns empty or error responses)."""
+        """Send one request, retrying on failure (Google sometimes returns empty or error responses).
+        A 429 is not retried; it raises RateLimitedError straight away."""
         for attempt in range(1, MAX_ATTEMPTS + 1):
             time.sleep(random.uniform(*PAUSE_SECONDS))
+            self._sent.append(time.monotonic())
+            response = None
             try:
-                text = self._page.evaluate(
+                response = self._page.evaluate(
                     SEND_REQUEST_JS, {"rpcid": rpcid, "payload": payload, "keys": _PAGE_DATA_KEYS}
                 )
-                return gf.parse_batchexecute_response(text, rpcid)
-            except (PlaywrightError, ValueError) as e:
+                if not 200 <= response["status"] < 300:
+                    raise _HttpError(response)
+                return gf.parse_batchexecute_response(response["text"], rpcid)
+            except (PlaywrightError, ValueError, _HttpError) as e:
+                retry_after = _retry_after_seconds(response)
+                self._log_error(self._error_details(rpcid, attempt, e, response, retry_after))
+                if response and response["status"] == 429:
+                    raise RateLimitedError(f"Google is limiting requests (HTTP 429 on {rpcid}).",
+                                           retry_after) from e
                 if attempt == MAX_ATTEMPTS:
                     raise GoogleRequestError(f"{rpcid} request failed after {MAX_ATTEMPTS} tries: {e}") from e
                 time.sleep(RETRY_DELAY_SECONDS * attempt)
+
+    def _error_details(self, rpcid: str, attempt: int, error: Exception, response: dict | None,
+                       retry_after: int | None) -> dict:
+        """What to log about a failed attempt, including how fast requests were going."""
+        now = time.monotonic()
+        return {
+            "rpcid": rpcid,
+            "attempt": attempt,
+            "http_status": response["status"] if response else None,
+            "error": str(error).splitlines()[0] if str(error) else type(error).__name__,
+            "retry_after": retry_after,
+            "headers": response["headers"] if response else None,
+            "body": response["text"][:ERROR_BODY_CHARS] if response else None,
+            "request_number": len(self._sent),
+            "client_seconds": round(now - self._sent[0]),
+            "requests_last_hour": sum(1 for t in self._sent if now - t <= 3600),
+        }
+
+
+def _retry_after_seconds(response: dict | None) -> int | None:
+    """Google's Retry-After header in seconds; it can be a number of seconds or a date."""
+    value = (response or {}).get("headers", {}).get("retry-after")
+    if not value:
+        return None
+    if value.strip().isdigit():
+        return int(value)
+    try:
+        when = email.utils.parsedate_to_datetime(value)
+    except (TypeError, ValueError):
+        return None
+    return max(0, round((when - datetime.now(when.tzinfo)).total_seconds()))

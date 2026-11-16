@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Terms of Use · Google Photos Sync</title>
+<link rel="stylesheet" href="/static/style.css">
+<style>
+  main { max-width: 680px; }
+  section ul { padding-left: 20px; }
+  section li { margin-bottom: 8px; }
+  label { display: flex; gap: 8px; align-items: flex-start; margin: 16px 0; }
+  label input { margin-top: 4px; }
+</style>
+</head>
+<body>
+<main>
+  <header><h1>Before you start</h1></header>
+  <section>
+    <p><b>Use Google Photos Sync at your own risk.</b></p>
+    <ul>
+      <li>This app is not made, endorsed or supported by Google.</li>
+      <li>It reads Google Photos through undocumented internal web endpoints and an automated browser.
+        Using it may go against Google's Terms of Service.</li>
+      <li>Google may <b>rate-limit, suspend or block</b> an account that uses it, and could change its
+        website at any time so that the app stops working.</li>
+      <li>You alone are responsible for how you use it. Consider trying it on an account you could afford
+        to lose access to, and keep your own backups.</li>
+      <li>The software is provided "as is", without warranty of any kind, and its authors are not liable for
+        any loss or damage from using it.</li>
+    </ul>
+    <label><input type="checkbox" id="agree">
+      I have read this, I understand my Google account could be limited or blocked, and I accept these risks.</label>
+    <button class="primary" id="accept-btn" disabled>Continue</button>
+    <div id="message"></div>
+  </section>
+</main>
+
+<script src="/static/common.js"></script>
+<script>
+const agree = document.getElementById("agree");
+const acceptBtn = document.getElementById("accept-btn");
+agree.addEventListener("change", () => { acceptBtn.disabled = !agree.checked; });
+acceptBtn.addEventListener("click", async () => {
+  try {
+    await api("POST", "/api/terms");
+    location.replace("/");
+  } catch (err) {
+    showMessage(err.message, true);
+  }
+});
+</script>
+</body>
+</html>

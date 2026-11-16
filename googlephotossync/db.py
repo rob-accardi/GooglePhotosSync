@@ -1,8 +1,9 @@
 """The SQLite database (data/library.db) holding everything scraped."""
 
+import json
 import sqlite3
 from contextlib import closing
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from .google.format import CHANGES_FIELDS, GoogleItem
 from .settings import DATA_DIR, ensure_data_dir
@@ -45,7 +46,39 @@ CREATE TABLE IF NOT EXISTS scrape_runs (
     status      TEXT NOT NULL,  -- running, done, stopped, failed
     items_seen  INTEGER NOT NULL DEFAULT 0,
     error       TEXT,
-    delta_checked INTEGER   -- full scrape only: 1 if it checked what "get changes" missed
+    delta_checked INTEGER,  -- full scrape only: 1 if it checked what "get changes" missed
+    -- Full scrape only; lets a stopped or failed full scrape be resumed by a later run:
+    first_run_id  INTEGER,  -- the run this full scrape began in (itself, unless resumed)
+    scrape_started TEXT,    -- when the full scrape began; items not seen since then are removed
+    page_id       TEXT,     -- next library page to read; NULL for the first page
+    new_token     TEXT,     -- delta token to save once the whole library has been read
+    token_issued  TEXT
+);
+
+-- Every failed request to Google, for reviewing rate limits and other problems
+CREATE TABLE IF NOT EXISTS request_errors (
+    id            INTEGER PRIMARY KEY,
+    time          TEXT NOT NULL,
+    account       TEXT,
+    run_id        INTEGER,          -- scrape_runs.id
+    rpcid         TEXT,             -- which request (see format.py RPC_*)
+    attempt       INTEGER,          -- 1 = first try, 2+ = retries
+    http_status   INTEGER,          -- NULL if no answer came back
+    error         TEXT,
+    retry_after   INTEGER,          -- seconds, from Google's Retry-After header
+    headers       TEXT,             -- response headers, JSON
+    body          TEXT,             -- start of the response body
+    request_number INTEGER,         -- how many requests this run had sent, this one included
+    client_seconds INTEGER,         -- seconds since this run's first request
+    requests_last_hour INTEGER      -- requests this run sent in the hour up to this one
+);
+
+-- Accounts Google has rate-limited (HTTP 429); no runs until wait_until
+CREATE TABLE IF NOT EXISTS rate_limits (
+    account       TEXT PRIMARY KEY,
+    strikes       INTEGER NOT NULL,  -- 429s in a row with no successful run between
+    last_429      TEXT NOT NULL,
+    wait_until    TEXT NOT NULL
 );
 
 -- What a full scrape found that "get changes" had missed
@@ -92,6 +125,10 @@ def _update_old_tables(conn: sqlite3.Connection) -> None:
         conn.execute("UPDATE scrape_runs SET kind = 'full'")
     if "delta_checked" not in run_columns:
         conn.execute("ALTER TABLE scrape_runs ADD COLUMN delta_checked INTEGER")
+    for column in ("first_run_id INTEGER", "scrape_started TEXT", "page_id TEXT", "new_token TEXT",
+                   "token_issued TEXT"):
+        if column.split()[0] not in run_columns:
+            conn.execute(f"ALTER TABLE scrape_runs ADD COLUMN {column}")
     old = [c for c in ("raw_library", "raw_details", "is_archived", "is_favorite") if c in item_columns]
     for column in old:
         conn.execute(f"ALTER TABLE google_items DROP COLUMN {column}")
@@ -194,7 +231,8 @@ def delta_check_result(run: dict | None) -> dict | None:
         misses = [dict(row) for row in conn.execute(
             "SELECT m.media_key, m.problem, m.details, i.file_name FROM delta_misses m "
             "LEFT JOIN google_items i ON i.account = ? AND i.media_key = m.media_key "
-            "WHERE m.run_id = ? ORDER BY m.problem, i.file_name", (run["account"], run["id"]))]
+            "WHERE m.run_id = ? ORDER BY m.problem, i.file_name",
+            (run["account"], run.get("first_run_id") or run["id"]))]
     counts = {p: sum(1 for m in misses if m["problem"] == p) for p in ("new", "changed", "removed")}
     return {"counts": counts, "misses": misses[:200]}
 
@@ -245,6 +283,66 @@ def update_run(conn: sqlite3.Connection, run_id: int, **fields) -> None:
     assignments = ", ".join(f"{name} = :{name}" for name in fields)
     with conn:
         conn.execute(f"UPDATE scrape_runs SET {assignments} WHERE id = :id", {**fields, "id": run_id})
+
+
+def find_resumable_full_scrape(conn: sqlite3.Connection, account: str, before_run: int | None = None) -> dict | None:
+    """The account's last full scrape (before run `before_run`, if given), if it ended
+    before reading the whole library."""
+    row = conn.execute("SELECT * FROM scrape_runs WHERE kind = 'full' AND account = ? AND id < ? "
+                       "ORDER BY id DESC LIMIT 1", (account, before_run or 2**62)).fetchone()
+    if row and row["status"] != "done" and row["scrape_started"]:
+        return dict(row)
+    return None
+
+
+def log_request_error(conn: sqlite3.Connection, run_id: int, account: str | None, details: dict) -> None:
+    """`details` comes from GooglePhotosClient: one failed request."""
+    row = {**details, "headers": json.dumps(details["headers"]) if details.get("headers") else None,
+           "time": _now(), "account": account, "run_id": run_id}
+    columns = ["time", "account", "run_id", "rpcid", "attempt", "http_status", "error", "retry_after",
+               "headers", "body", "request_number", "client_seconds", "requests_last_hour"]
+    with conn:
+        conn.execute(f"INSERT INTO request_errors ({', '.join(columns)}) "
+                     f"VALUES ({', '.join(':' + c for c in columns)})", {c: row.get(c) for c in columns})
+
+
+# How long to wait after the 1st, 2nd and 3rd+ 429 in a row
+RATE_LIMIT_WAITS = [timedelta(hours=1), timedelta(hours=4), timedelta(hours=24)]
+
+
+def record_rate_limit(conn: sqlite3.Connection, account: str, retry_after_seconds: int | None) -> str:
+    """Note a 429 and work out how long to wait; returns the wait_until time.
+    Waits longer each time in a row, or as long as Google's Retry-After asked if that's longer."""
+    row = conn.execute("SELECT strikes FROM rate_limits WHERE account = ?", (account,)).fetchone()
+    strikes = (row["strikes"] if row else 0) + 1
+    wait = RATE_LIMIT_WAITS[min(strikes, len(RATE_LIMIT_WAITS)) - 1]
+    if retry_after_seconds:
+        wait = max(wait, timedelta(seconds=retry_after_seconds))
+    now = datetime.now()
+    wait_until = (now + wait).isoformat(timespec="seconds")
+    with conn:
+        conn.execute(
+            "INSERT INTO rate_limits (account, strikes, last_429, wait_until) VALUES (?, ?, ?, ?) "
+            "ON CONFLICT (account) DO UPDATE SET strikes = excluded.strikes, last_429 = excluded.last_429, "
+            "wait_until = excluded.wait_until",
+            (account, strikes, now.isoformat(timespec="seconds"), wait_until),
+        )
+    return wait_until
+
+
+def clear_rate_limit(conn: sqlite3.Connection, account: str) -> None:
+    """After a run that finished without a 429: the next 429 starts again at the shortest wait."""
+    with conn:
+        conn.execute("DELETE FROM rate_limits WHERE account = ?", (account,))
+
+
+def rate_limited_until(account: str | None) -> str | None:
+    """When the account may send requests again, or None if it isn't waiting."""
+    if not account:
+        return None
+    with closing(connect()) as conn:
+        row = conn.execute("SELECT wait_until FROM rate_limits WHERE account = ?", (account,)).fetchone()
+    return row["wait_until"] if row and row["wait_until"] > _now() else None
 
 
 def last_run() -> dict | None:

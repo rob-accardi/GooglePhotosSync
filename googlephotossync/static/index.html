@@ -42,6 +42,7 @@
       </button>
     </div>
     <div id="message"></div>
+    <div id="rate-limit" class="bad" hidden></div>
     <div id="run-status"></div>
     <div id="totals"></div>
   </section>
@@ -49,7 +50,9 @@
     <h3>Library</h3>
     <p><b>Full scrape</b> reads your whole Google Photos library. A big library takes a while.</p>
     <p><b>Get changes</b> picks up only what's new since your last full scrape or your last &quot;Get changes&quot; run.</p>
-    <p><b>Stop</b> ends either one early.</p>
+    <p><b>Stop</b> ends either one early. The next full scrape carries on where a stopped one ended.</p>
+    <p>If Google says the app is sending too many requests, the run stops and the buttons stay off for a
+      while: 1 hour the first time, then 4, then 24 hours if it happens again.</p>
     <p><b>Use storage</b> counts items that count against your Google storage.
       <b>Removed</b> counts items deleted from Google Photos.
       <b>Up to date as of</b> is the time the app's copy matches Google Photos.</p>
@@ -68,6 +71,7 @@ const stopBtn = document.getElementById("stop-btn");
 const running = document.getElementById("running");
 const runningText = document.getElementById("running-text");
 const runningTimer = document.getElementById("running-timer");
+const rateLimit = document.getElementById("rate-limit");
 let scrapeTimer = null;
 let runStarted = null;  // the running scrape's start time, for the timer; null when none is running
 
@@ -160,10 +164,16 @@ function totalsTable(totals) {
 
 async function refreshScrape() {
   const s = await api("GET", "/api/scrape");
-  fullBtn.disabled = s.running;
+  const waiting = !!s.rate_limited_until;
+  fullBtn.disabled = s.running || waiting;
+  fullBtn.textContent = s.resumable != null ? "Resume full scrape" : "Full scrape";
+  fullBtn.title = s.resumable != null
+    ? `Carries on after the ${formatCount(s.resumable)} items the last full scrape read.` : "";
   // no delta token until the first full scrape finishes
-  changesBtn.disabled = s.running || !s.delta_token_issued;
+  changesBtn.disabled = s.running || waiting || !s.delta_token_issued;
   changesBtn.title = s.delta_token_issued ? "" : "Available after the first full scrape for this account finishes.";
+  rateLimit.hidden = !waiting || s.running;
+  rateLimit.textContent = waiting ? `Google is limiting this account. Try again after ${formatTime(s.rate_limited_until)}.` : "";
   picker.disabled = s.running;
   clearTimeout(scrapeTimer);
   const p = s.progress;
@@ -180,6 +190,7 @@ async function refreshScrape() {
   runStatus.innerHTML = s.running ? "" : runSummary(s.last_run) + deltaCheck(s.delta_check);
   totalsDiv.innerHTML = totalsTable(s.totals);
   if (s.running) scrapeTimer = setTimeout(refreshScrape, 2000);
+  else if (waiting) scrapeTimer = setTimeout(refreshScrape, 60000);  // turn the buttons back on when the wait ends
 }
 
 for (const [btn, url] of [[fullBtn, "/api/scrape/full"], [changesBtn, "/api/scrape/changes"]]) {
