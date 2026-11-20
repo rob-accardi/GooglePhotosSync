@@ -26,7 +26,8 @@ from contextlib import closing
 from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import sync_playwright
 
-from .. import db
+from .. import db, matching
+from ..local.scan import computer_name
 from . import format as gf
 from . import profiles
 from .client import GooglePhotosClient, GoogleRequestError, RateLimitedError, WindowClosedError
@@ -139,6 +140,7 @@ def _worker(name: str, kind: str) -> None:
                         pass  # user already closed the window
             if status == "done":
                 db.clear_rate_limit(conn, account)
+                matching.run(conn, computer_name())
         except RateLimitedError as e:
             until = db.record_rate_limit(conn, account, e.retry_after_seconds)
             error = _wait_message(until)

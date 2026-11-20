@@ -2,11 +2,13 @@
 
 Every photo and video in the folders and their subfolders is listed. Its details are read
 through Windows (details.py) only if the file is new or its size or date modified changed,
-so later scans are much faster than the first. Files that are gone are removed from the
+so later scans are much faster than the first. The same goes for each file's fingerprint
+(SHA-1 of the whole file), used to match it to Google items. Files that are gone are removed from the
 table, except in folders that can't be found right now (e.g. an unplugged drive).
 """
 
 import getpass
+import hashlib
 import os
 import socket
 import threading
@@ -16,7 +18,7 @@ from pathlib import Path
 
 import pythoncom
 
-from .. import db
+from .. import db, matching
 from . import folders
 from .details import kind_of, read_details
 
@@ -73,6 +75,8 @@ def _worker() -> None:
             status, error = "failed", None
             try:
                 status = _scan(conn, scan_id, computer, user)
+                if status == "done":
+                    matching.run(conn, computer)
             except Exception as e:  # anything unexpected; shown on the page
                 error = str(e).splitlines()[0] if str(e) else type(e).__name__
                 raise
@@ -117,8 +121,12 @@ def _scan(conn, scan_id: int, computer: str, user: str) -> str:
         row = {"computer": computer, "path": path, "folder": dirpath, "name": name, "kind": kind,
                "size": info.st_size, "modified": modified, "windows_user": user}
         old = saved.get(path)
-        if not (old and old[0] == info.st_size and old[1] == modified and old[2]):
+        unchanged = old and old[0] == info.st_size and old[1] == modified
+        if not (unchanged and old[2]):
             row.update(_details(path, kind))
+        if not (unchanged and old[3]):
+            row["sha1"] = _fingerprint(path)
+        if not (unchanged and old[2] and old[3]):
             _progress["details_read"] += 1
         batch.append(row)
         seen.add(path)
@@ -145,6 +153,18 @@ def _details(path: str, kind: str) -> dict:
     except Exception as e:
         return {"details_read": _now(), "details_error": str(e).splitlines()[0] or type(e).__name__}
     return {**vars(details), "details_read": _now(), "details_error": None}
+
+
+def _fingerprint(path: str) -> str | None:
+    """SHA-1 of the whole file, as hex; None if it can't be read."""
+    h = hashlib.sha1()
+    try:
+        with open(path, "rb") as f:
+            while chunk := f.read(1 << 20):
+                h.update(chunk)
+    except OSError:
+        return None
+    return h.hexdigest()
 
 
 def _now() -> str:

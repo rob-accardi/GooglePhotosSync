@@ -265,11 +265,11 @@ function totalsTable(t) {
   if (!t) return "";
   return `
     <table style="margin-top: 16px">
-      <thead><tr><th>Account</th><th class="num">Photos</th><th class="num">Videos</th><th class="num">Albums</th>
+      <thead><tr><th>Account</th><th class="num">Photos</th><th class="num">Videos</th><th class="num">Albums</th><th class="num">On this computer</th>
         <th class="num hide-small">Count toward storage</th><th class="num hide-small">Deleted</th>
         <th class="hide-small">Last synced</th></tr></thead>
       <tbody>
-        <tr><td>${escapeHtml(t.account)}</td><td class="num">${formatCount(t.photos)}</td><td class="num">${formatCount(t.videos)}</td><td class="num">${formatCount(t.albums)}</td>
+        <tr><td>${escapeHtml(t.account)}</td><td class="num">${formatCount(t.photos)}</td><td class="num">${formatCount(t.videos)}</td><td class="num">${formatCount(t.albums)}</td><td class="num">${formatCount(t.on_computer)}</td>
           <td class="num hide-small">${formatCount(t.takes_up_space)}</td><td class="num hide-small">${formatCount(t.removed)}</td>
           <td class="hide-small">${t.delta_token_issued ? formatTime(t.delta_token_issued) : '<span class="muted">Never</span>'}</td></tr>
       </tbody>
@@ -401,9 +401,9 @@ function scanTotals(t) {
   return `
     <table style="margin-top: 16px">
       <thead><tr><th class="num">Photos</th><th class="num">Videos</th><th class="num">Size</th>
-        <th class="num">Unreadable</th></tr></thead>
+        <th class="num">On Google</th><th class="num">Unreadable</th></tr></thead>
       <tbody><tr><td class="num">${formatCount(t.photos)}</td><td class="num">${formatCount(t.videos)}</td>
-        <td class="num">${formatSize(t.size)}</td><td class="num">${formatCount(t.unreadable)}</td></tr></tbody>
+        <td class="num">${formatSize(t.size)}</td><td class="num">${formatCount(t.on_google)}</td><td class="num">${formatCount(t.unreadable)}</td></tr></tbody>
     </table>`;
 }
 

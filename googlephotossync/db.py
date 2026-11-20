@@ -136,11 +136,26 @@ CREATE TABLE IF NOT EXISTS local_files (
     comment       TEXT,
     details_read  TEXT,           -- when the above were read; NULL if not yet
     details_error TEXT,           -- why Windows couldn't read them, if it couldn't
+    sha1          TEXT,           -- fingerprint of the whole file, hex; Google's dedup key is the same
+                                  -- fingerprint of the file as uploaded (see matching.py)
     windows_user  TEXT,           -- who ran the scan that found it
     first_seen    TEXT NOT NULL,
     last_seen     TEXT NOT NULL,
     PRIMARY KEY (computer, path)
 );
+
+-- Google items paired with local files (see matching.py). A pair is kept once found, even if
+-- either file changes later (e.g. details written into it), until one side is gone.
+CREATE TABLE IF NOT EXISTS matches (
+    account     TEXT NOT NULL,  -- google_items.account
+    media_key   TEXT NOT NULL,  -- google_items.media_key
+    computer    TEXT NOT NULL,  -- local_files.computer
+    path        TEXT NOT NULL,  -- local_files.path
+    method      TEXT NOT NULL,  -- fingerprint (same file) or name (same name and length/date/size)
+    matched     TEXT NOT NULL,  -- when the pair was found
+    PRIMARY KEY (account, media_key, computer, path)
+);
+CREATE INDEX IF NOT EXISTS matches_by_file ON matches (computer, path);
 
 CREATE TABLE IF NOT EXISTS local_scans (
     id            INTEGER PRIMARY KEY,
@@ -194,6 +209,8 @@ def _update_old_tables(conn: sqlite3.Connection) -> None:
                    "new_token TEXT", "token_issued TEXT"):
         if column.split()[0] not in run_columns:
             conn.execute(f"ALTER TABLE scrape_runs ADD COLUMN {column}")
+    if "sha1" not in _columns(conn, "local_files"):
+        conn.execute("ALTER TABLE local_files ADD COLUMN sha1 TEXT")
     album_columns = _columns(conn, "albums")
     for column in ("is_mine INTEGER", "modified TEXT"):
         if column.split()[0] not in album_columns:
@@ -496,7 +513,8 @@ def account_totals(account: str | None) -> dict | None:
                    SUM(removed IS NULL AND takes_up_space = 1) AS takes_up_space,
                    SUM(removed IS NOT NULL) AS removed,
                    t.issued AS delta_token_issued,
-                   (SELECT COUNT(*) FROM albums a WHERE a.account = i.account AND a.removed IS NULL AND a.is_mine = 1) AS albums
+                   (SELECT COUNT(*) FROM albums a WHERE a.account = i.account AND a.removed IS NULL AND a.is_mine = 1) AS albums,
+                   (SELECT COUNT(DISTINCT m.media_key) FROM matches m WHERE m.account = i.account) AS on_computer
             FROM google_items i LEFT JOIN delta_tokens t ON t.account = i.account
             WHERE i.account = ? GROUP BY i.account
         """, (account,)).fetchone()
@@ -504,31 +522,34 @@ def account_totals(account: str | None) -> dict | None:
 
 
 def local_file_states(conn: sqlite3.Connection, computer: str) -> dict[str, tuple]:
-    """For every saved file on the computer: path -> (size, modified, details_read)."""
-    return {r["path"]: (r["size"], r["modified"], r["details_read"]) for r in conn.execute(
-        "SELECT path, size, modified, details_read FROM local_files WHERE computer = ?", (computer,))}
+    """For every saved file on the computer: path -> (size, modified, details_read, sha1)."""
+    return {r["path"]: (r["size"], r["modified"], r["details_read"], r["sha1"]) for r in conn.execute(
+        "SELECT path, size, modified, details_read, sha1 FROM local_files WHERE computer = ?", (computer,))}
 
 
 def save_local_files(conn: sqlite3.Connection, rows: list[dict]) -> None:
-    """Add or update files. A row with details_read None keeps the details already saved."""
+    """Add or update files. A row with details_read None keeps the details already saved;
+    one with sha1 None keeps the fingerprint already saved."""
     now = _now()
     base = ["computer", "path", "folder", "name", "kind", "size", "modified", "windows_user"]
     details = ["media_created", "duration_ms", "video_format", "width", "height", "title", "comment",
                "details_read", "details_error"]
-    columns = base + details + ["first_seen", "last_seen"]
+    columns = base + details + ["sha1", "first_seen", "last_seen"]
     sql = (f"INSERT INTO local_files ({', '.join(columns)}) VALUES ({', '.join(':' + c for c in columns)}) "
            "ON CONFLICT (computer, path) DO UPDATE SET "
            + ", ".join(f"{c} = excluded.{c}" for c in base[2:] + ["last_seen"])
            + ", " + ", ".join(f"{c} = CASE WHEN excluded.details_read IS NULL THEN {c} ELSE excluded.{c} END"
-                              for c in details))
+                              for c in details)
+           + ", sha1 = COALESCE(excluded.sha1, sha1)")
     with conn:
-        conn.executemany(sql, [{**{c: None for c in details}, **row, "first_seen": now, "last_seen": now}
+        conn.executemany(sql, [{**{c: None for c in details}, "sha1": None, **row, "first_seen": now, "last_seen": now}
                                for row in rows])
 
 
 def remove_local_files(conn: sqlite3.Connection, computer: str, paths: list[str]) -> None:
     with conn:
         conn.executemany("DELETE FROM local_files WHERE computer = ? AND path = ?", [(computer, p) for p in paths])
+        conn.executemany("DELETE FROM matches WHERE computer = ? AND path = ?", [(computer, p) for p in paths])
 
 
 def start_local_scan(conn: sqlite3.Connection, computer: str) -> int:
@@ -556,8 +577,9 @@ def local_totals(computer: str) -> dict:
     with closing(connect()) as conn:
         row = conn.execute("""
             SELECT SUM(kind = 'photo') AS photos, SUM(kind = 'video') AS videos, SUM(size) AS size,
-                   SUM(details_error IS NOT NULL) AS unreadable
-            FROM local_files WHERE computer = ?""", (computer,)).fetchone()
+                   SUM(details_error IS NOT NULL) AS unreadable,
+                   (SELECT COUNT(DISTINCT path) FROM matches m WHERE m.computer = ?) AS on_google
+            FROM local_files WHERE computer = ?""", (computer, computer)).fetchone()
     return dict(row)
 
 
