@@ -6,6 +6,7 @@ from contextlib import closing
 from datetime import datetime, timedelta
 
 from .google.format import CHANGES_FIELDS, Album, GoogleItem
+from .local.computer import computer_id, computer_name
 from .settings import DATA_DIR, ensure_data_dir
 
 DB_FILE = DATA_DIR / "library.db"
@@ -117,9 +118,16 @@ CREATE TABLE IF NOT EXISTS album_items (
 );
 CREATE INDEX IF NOT EXISTS album_items_by_item ON album_items (account, media_key);
 
+-- Each computer that has scanned folders (see local/computer.py)
+CREATE TABLE IF NOT EXISTS computers (
+    id          TEXT PRIMARY KEY,  -- Windows' ID for the computer; stays the same if it's renamed
+    name        TEXT NOT NULL,     -- the computer's name when the app last ran on it
+    last_seen   TEXT NOT NULL
+);
+
 -- Photos and videos in the folders on each computer (see local/folders.py)
 CREATE TABLE IF NOT EXISTS local_files (
-    computer      TEXT NOT NULL,  -- computer name
+    computer      TEXT NOT NULL,  -- computers.id
     path          TEXT NOT NULL,  -- full path
     folder        TEXT NOT NULL,  -- the folder it's in
     name          TEXT NOT NULL,  -- file name
@@ -149,17 +157,31 @@ CREATE TABLE IF NOT EXISTS local_files (
 CREATE TABLE IF NOT EXISTS matches (
     account     TEXT NOT NULL,  -- google_items.account
     media_key   TEXT NOT NULL,  -- google_items.media_key
-    computer    TEXT NOT NULL,  -- local_files.computer
+    computer    TEXT NOT NULL,  -- computers.id
     path        TEXT NOT NULL,  -- local_files.path
-    method      TEXT NOT NULL,  -- fingerprint (same file) or name (same name and length/date/size)
+    method      TEXT NOT NULL,  -- fingerprint (same file), name (same name and length/date/size),
+                                -- or manual (paired by the user in the "Only on Google" report)
     matched     TEXT NOT NULL,  -- when the pair was found
+    checked     TEXT,           -- when the user said it's right ("Pairs to check" review, or paired by hand);
+                                -- checked pairs are left out of "Pairs to check"
     PRIMARY KEY (account, media_key, computer, path)
 );
 CREATE INDEX IF NOT EXISTS matches_by_file ON matches (computer, path);
 
+-- Pairs the user unpaired in the "Pairs to check" report: matching.py never pairs them again,
+-- and the "Only on Google" report no longer suggests the file for the item.
+CREATE TABLE IF NOT EXISTS rejected_pairs (
+    account     TEXT NOT NULL,
+    media_key   TEXT NOT NULL,
+    computer    TEXT NOT NULL,
+    path        TEXT NOT NULL,
+    rejected    TEXT NOT NULL,  -- when the user unpaired them
+    PRIMARY KEY (account, media_key, computer, path)
+);
+
 CREATE TABLE IF NOT EXISTS local_scans (
     id            INTEGER PRIMARY KEY,
-    computer      TEXT NOT NULL,
+    computer      TEXT NOT NULL,  -- computers.id
     started       TEXT NOT NULL,
     finished      TEXT,
     status        TEXT NOT NULL,  -- running, done, stopped, failed
@@ -167,6 +189,26 @@ CREATE TABLE IF NOT EXISTS local_scans (
     details_read  INTEGER NOT NULL DEFAULT 0,  -- files whose details were (re-)read
     removed       INTEGER NOT NULL DEFAULT 0,  -- files gone since the last scan
     error         TEXT
+);
+
+-- Albums the app made to hold the items missing from a computer, for downloading them (google/scrape.py
+-- "album" runs; the only change the app makes to the account). One row per album per run: the items are
+-- split across albums so each stays under Google's item limit and a manageable zip size.
+CREATE TABLE IF NOT EXISTS download_albums (
+    run_id      INTEGER NOT NULL,     -- scrape_runs.id of the run that filled it
+    part        INTEGER NOT NULL,     -- 1, 2, ...: which of the run's albums
+    account     TEXT NOT NULL,
+    computer    TEXT NOT NULL,        -- computers.id the items were missing from
+    album_key   TEXT,                 -- Google's ID for the album; NULL until it's made
+    title       TEXT NOT NULL,
+    items_total INTEGER NOT NULL,
+    size_total  INTEGER NOT NULL,     -- bytes
+    items_added INTEGER NOT NULL DEFAULT 0,
+    old_items   INTEGER,              -- a "waiting" run: items still in this album from last time
+    skipped     TEXT,                 -- JSON list of media keys Google wouldn't add (e.g. deleted since the last sync)
+    planned     TEXT,                 -- JSON list of the media keys meant for this album, in order,
+                                      -- so a stopped or failed run can be continued
+    PRIMARY KEY (run_id, part)
 );
 
 -- The gJL1hd delta token for each account: send it to get changes made after it was issued
@@ -209,6 +251,17 @@ def _update_old_tables(conn: sqlite3.Connection) -> None:
                    "new_token TEXT", "token_issued TEXT"):
         if column.split()[0] not in run_columns:
             conn.execute(f"ALTER TABLE scrape_runs ADD COLUMN {column}")
+    if "part" not in _columns(conn, "download_albums"):
+        # the first version held one album per run; no app version filled it on a real account
+        conn.execute("DROP TABLE download_albums")
+        conn.executescript(SCHEMA)
+    album_columns_now = _columns(conn, "download_albums")
+    for column in ("skipped TEXT", "planned TEXT"):
+        if column.split()[0] not in album_columns_now:
+            conn.execute(f"ALTER TABLE download_albums ADD COLUMN {column}")
+    if "checked" not in _columns(conn, "matches"):
+        conn.execute("ALTER TABLE matches ADD COLUMN checked TEXT")
+        conn.execute("UPDATE matches SET checked = matched WHERE method = 'manual'")
     if "sha1" not in _columns(conn, "local_files"):
         conn.execute("ALTER TABLE local_files ADD COLUMN sha1 TEXT")
     album_columns = _columns(conn, "albums")
@@ -216,12 +269,28 @@ def _update_old_tables(conn: sqlite3.Connection) -> None:
         if column.split()[0] not in album_columns:
             conn.execute(f"ALTER TABLE albums ADD COLUMN {column}")
     conn.execute("UPDATE albums SET is_mine = 1 WHERE is_mine IS NULL")  # only the user's own were saved before
+    _record_computer(conn)
     old = [c for c in ("raw_library", "raw_details", "is_archived", "is_favorite") if c in item_columns]
     for column in old:
         conn.execute(f"ALTER TABLE google_items DROP COLUMN {column}")
     conn.commit()
     if old:
         conn.execute("VACUUM")  # give the freed space back to the disk
+
+
+def _record_computer(conn: sqlite3.Connection) -> None:
+    """Add this computer to the computers table, or update its name if it was renamed. The first
+    time, also move its rows over from the computer's name, which tagged them before."""
+    id_, name = computer_id(), computer_name()
+    known = conn.execute("SELECT name FROM computers WHERE id = ?", (id_,)).fetchone()
+    if known and known["name"] == name:
+        return
+    if not known:
+        for table in ("local_files", "matches", "local_scans"):
+            conn.execute(f"UPDATE {table} SET computer = ? WHERE computer = ?", (id_, name))
+    conn.execute("INSERT INTO computers (id, name, last_seen) VALUES (?, ?, ?) "
+                 "ON CONFLICT (id) DO UPDATE SET name = excluded.name, last_seen = excluded.last_seen",
+                 (id_, name, _now()))
 
 
 def _columns(conn: sqlite3.Connection, table: str) -> set[str]:
@@ -491,17 +560,18 @@ def rate_limited_until(account: str | None) -> str | None:
 
 
 def last_run(account: str | None) -> dict | None:
-    """The account's newest run."""
+    """The account's newest run that read the library (not one that made a download album)."""
     if not account:
         return None
     with closing(connect()) as conn:
-        row = conn.execute("SELECT * FROM scrape_runs WHERE account = ? ORDER BY id DESC LIMIT 1",
-                           (account,)).fetchone()
+        row = conn.execute("SELECT * FROM scrape_runs WHERE account = ? AND kind != 'album' "
+                           "ORDER BY id DESC LIMIT 1", (account,)).fetchone()
         return dict(row) if row else None
 
 
-def account_totals(account: str | None) -> dict | None:
-    """Item counts for one account, or None if it has no items yet."""
+def account_totals(account: str | None, computer: str) -> dict | None:
+    """Item counts for one account, or None if it has no items yet. on_computer counts the items
+    paired with a file on the given computer."""
     if not account:
         return None
     with closing(connect()) as conn:
@@ -514,10 +584,13 @@ def account_totals(account: str | None) -> dict | None:
                    SUM(removed IS NOT NULL) AS removed,
                    t.issued AS delta_token_issued,
                    (SELECT COUNT(*) FROM albums a WHERE a.account = i.account AND a.removed IS NULL AND a.is_mine = 1) AS albums,
-                   (SELECT COUNT(DISTINCT m.media_key) FROM matches m WHERE m.account = i.account) AS on_computer
+                   (SELECT COUNT(DISTINCT m.media_key) FROM matches m WHERE m.account = i.account
+                    AND m.computer = :computer) AS on_computer,
+                   (SELECT COUNT(*) FROM matches m WHERE m.account = i.account AND m.computer = :computer
+                    AND m.method != 'fingerprint' AND m.checked IS NULL) AS to_check
             FROM google_items i LEFT JOIN delta_tokens t ON t.account = i.account
-            WHERE i.account = ? GROUP BY i.account
-        """, (account,)).fetchone()
+            WHERE i.account = :account GROUP BY i.account
+        """, {"computer": computer, "account": account}).fetchone()
         return dict(row) if row else None
 
 
@@ -550,6 +623,7 @@ def remove_local_files(conn: sqlite3.Connection, computer: str, paths: list[str]
     with conn:
         conn.executemany("DELETE FROM local_files WHERE computer = ? AND path = ?", [(computer, p) for p in paths])
         conn.executemany("DELETE FROM matches WHERE computer = ? AND path = ?", [(computer, p) for p in paths])
+        conn.executemany("DELETE FROM rejected_pairs WHERE computer = ? AND path = ?", [(computer, p) for p in paths])
 
 
 def start_local_scan(conn: sqlite3.Connection, computer: str) -> int:
@@ -581,6 +655,141 @@ def local_totals(computer: str) -> dict:
                    (SELECT COUNT(DISTINCT path) FROM matches m WHERE m.computer = ?) AS on_google
             FROM local_files WHERE computer = ?""", (computer, computer)).fetchone()
     return dict(row)
+
+
+def thumbnail_url(account: str, media_key: str) -> str | None:
+    with closing(connect()) as conn:
+        row = conn.execute("SELECT thumbnail_url FROM google_items WHERE account = ? AND media_key = ?",
+                           (account, media_key)).fetchone()
+    return row["thumbnail_url"] if row else None
+
+
+def is_local_file(computer: str, path: str) -> bool:
+    """Whether a scan of this computer found the file."""
+    with closing(connect()) as conn:
+        return conn.execute("SELECT 1 FROM local_files WHERE computer = ? AND path = ?",
+                            (computer, path)).fetchone() is not None
+
+
+def pair_by_hand(account: str, computer: str, pairs: list[tuple[str, str]]) -> int:
+    """Pair Google items with local files, given as (media_key, path). Pairs whose item or file
+    no longer exists are skipped. Returns how many were added."""
+    now = _now()
+    with closing(connect()) as conn, conn:
+        added = 0
+        for media_key, path in pairs:
+            exists = conn.execute("""SELECT 1 FROM google_items g, local_files l
+                WHERE g.account = ? AND g.media_key = ? AND g.removed IS NULL AND l.computer = ? AND l.path = ?""",
+                (account, media_key, computer, path)).fetchone()
+            if not exists:
+                continue
+            conn.execute("DELETE FROM rejected_pairs WHERE account = ? AND media_key = ? AND computer = ? AND path = ?",
+                         (account, media_key, computer, path))
+            added += conn.execute("INSERT OR IGNORE INTO matches (account, media_key, computer, path, method, matched, "
+                                  "checked) VALUES (?, ?, ?, ?, 'manual', ?, ?)",
+                                  (account, media_key, computer, path, now, now)).rowcount
+        return added
+
+
+def check_pair(account: str, computer: str, media_key: str, path: str) -> None:
+    """The user says the pair is right: leave it out of "Pairs to check"."""
+    with closing(connect()) as conn, conn:
+        conn.execute("UPDATE matches SET checked = ? WHERE account = ? AND media_key = ? AND computer = ? AND path = ?",
+                     (_now(), account, media_key, computer, path))
+
+
+def unpair(account: str, computer: str, media_key: str, path: str) -> None:
+    """Remove a pair (if there is one) and remember it, so it isn't made or suggested again."""
+    with closing(connect()) as conn, conn:
+        conn.execute("DELETE FROM matches WHERE account = ? AND media_key = ? AND computer = ? AND path = ?",
+                     (account, media_key, computer, path))
+        conn.execute("INSERT OR REPLACE INTO rejected_pairs (account, media_key, computer, path, rejected) "
+                     "VALUES (?, ?, ?, ?, ?)", (account, media_key, computer, path, _now()))
+
+
+def save_download_albums(conn: sqlite3.Connection, run_id: int, account: str, computer: str,
+                         albums: list[dict]) -> None:
+    """albums: {part, title, items_total, size_total, and optionally album_key, old_items, items_added,
+    skipped, planned}"""
+    defaults = {"album_key": None, "old_items": None, "items_added": 0, "skipped": None, "planned": None}
+    with conn:
+        conn.executemany("""INSERT INTO download_albums (run_id, part, account, computer, title, album_key,
+                items_total, size_total, old_items, items_added, skipped, planned)
+            VALUES (:run_id, :part, :account, :computer, :title, :album_key,
+                :items_total, :size_total, :old_items, :items_added, :skipped, :planned)""",
+            [{**defaults, **a, "run_id": run_id, "account": account, "computer": computer} for a in albums])
+
+
+def update_download_album(conn: sqlite3.Connection, run_id: int, part: int, **fields) -> None:
+    assignments = ", ".join(f"{name} = :{name}" for name in fields)
+    with conn:
+        conn.execute(f"UPDATE download_albums SET {assignments} WHERE run_id = :run_id AND part = :part",
+                     {**fields, "run_id": run_id, "part": part})
+
+
+def previous_download_albums(conn: sqlite3.Connection, account: str, computer: str) -> list[dict]:
+    """The albums the app made for this computer, by part: {part: {album_key, title}}, newest first
+    when a part was made more than once."""
+    rows = conn.execute("""SELECT part, album_key, title FROM download_albums
+        WHERE account = ? AND computer = ? AND album_key IS NOT NULL ORDER BY run_id DESC""",
+        (account, computer)).fetchall()
+    albums: dict[int, dict] = {}
+    for r in rows:
+        albums.setdefault(r["part"], dict(r))
+    return [albums[part] for part in sorted(albums)]
+
+
+def unfinished_download_run(account: str, computer: str) -> list[dict] | None:
+    """The albums of the newest download-album run, if it stopped or failed before filling them all."""
+    with closing(connect()) as conn:
+        run = conn.execute("""SELECT r.id, r.status FROM scrape_runs r WHERE r.kind = 'album' AND EXISTS (
+            SELECT 1 FROM download_albums d WHERE d.run_id = r.id AND d.account = ? AND d.computer = ?)
+            ORDER BY r.id DESC LIMIT 1""", (account, computer)).fetchone()
+        if not run or run["status"] not in ("stopped", "failed"):
+            return None
+        return [dict(r) for r in conn.execute(
+            "SELECT part, title, album_key, items_total, size_total, items_added, skipped, planned "
+            "FROM download_albums WHERE run_id = ? ORDER BY part", (run["id"],))]
+
+
+def last_download_run(account: str | None, computer: str) -> dict | None:
+    """The newest run that filled download albums for this computer, with its albums."""
+    if not account:
+        return None
+    with closing(connect()) as conn:
+        run = conn.execute("""SELECT r.id AS run_id, r.started, r.finished, r.status, r.error FROM scrape_runs r
+            WHERE r.kind = 'album' AND EXISTS (SELECT 1 FROM download_albums d WHERE d.run_id = r.id
+                AND d.account = ? AND d.computer = ?) ORDER BY r.id DESC LIMIT 1""", (account, computer)).fetchone()
+        if not run:
+            return None
+        albums = [dict(r) for r in conn.execute(
+            "SELECT part, title, album_key, items_total, size_total, items_added, old_items, skipped "
+            "FROM download_albums WHERE run_id = ? ORDER BY part", (run["run_id"],))]
+        skipped_keys = [k for a in albums for k in json.loads(a.pop("skipped") or "[]")]
+        marks = ",".join("?" * len(skipped_keys))
+        skipped = [dict(r) for r in conn.execute(
+            f"SELECT media_key, file_name FROM google_items WHERE account = ? AND media_key IN ({marks})",
+            (account, *skipped_keys))] if skipped_keys else []
+    return {**dict(run), "albums": albums, "skipped": skipped}
+
+
+def download_albums_left(account: str | None) -> list[dict]:
+    """The albums the app made for downloading that are still on Google as far as the app knows:
+    every album that no Sync now has found deleted since it was made. {album_key, title}"""
+    if not account:
+        return []
+    with closing(connect()) as conn:
+        # when Sync now last read the albums list
+        list_read = conn.execute("SELECT MAX(last_seen) FROM albums WHERE account = ?", (account,)).fetchone()[0]
+        rows = conn.execute("""SELECT d.album_key, MAX(d.title) AS title, MAX(r.started) AS made,
+                a.media_key IS NOT NULL AS known, a.removed
+            FROM download_albums d JOIN scrape_runs r ON r.id = d.run_id
+            LEFT JOIN albums a ON a.account = d.account AND a.media_key = d.album_key
+            WHERE d.account = ? AND d.album_key IS NOT NULL
+            GROUP BY d.album_key ORDER BY d.computer, MIN(d.part)""", (account,)).fetchall()
+    # an album Sync now hasn't seen is still there if it was made after the last sync
+    return [{"album_key": r["album_key"], "title": r["title"]} for r in rows
+            if not r["removed"] and (r["known"] or not list_read or list_read < r["made"])]
 
 
 def unreadable_local_files(computer: str, limit: int = 200) -> list[dict]:

@@ -80,7 +80,7 @@
 
   <div class="row">
   <section>
-    <div class="section-head"><h2>This computer</h2></div>
+    <div class="section-head"><h2>This computer<span id="computer-name" class="muted"></span></h2></div>
     <table id="folders"></table>
     <div class="actions" style="margin-top: 12px">
       <button class="primary" id="scan-btn">Scan folders</button>
@@ -137,6 +137,8 @@ const BUSY_TEXT = {
   "checking": "Checking login...",
   "scraping": "Reading library...",
   "getting changes": "Syncing...",
+  "making album": "Making album of missing items...",
+  "showing pictures": "Showing pictures for review...",
 };
 
 // What to call an account that hasn't been logged in yet
@@ -260,6 +262,17 @@ function deltaCheck(check) {
     </details>`;
 }
 
+// albums the app made for downloading that haven't been deleted yet (as of the last Sync now)
+function downloadAlbumsBanner(albums) {
+  if (!albums?.length) return "";
+  const links = albums.map(a => `<a href="https://photos.google.com/album/${encodeURIComponent(a.album_key)}"
+    target="_blank" rel="noopener">${escapeHtml(a.title)}</a>`).join(", ");
+  return `<div class="banner">The app made ${albums.length === 1 ? "an album" : "albums"} for downloading: ${links}.
+    Once you've downloaded ${albums.length === 1 ? "it" : "them"}, delete ${albums.length === 1 ? "it" : "them"} in Google Photos.
+    Deleting an album doesn't delete the photos and videos in it.
+    <span class="muted">This message goes away at the next <b>Sync now</b> after they're deleted.</span></div>`;
+}
+
 // counts for the selected account
 function totalsTable(t) {
   if (!t) return "";
@@ -273,7 +286,10 @@ function totalsTable(t) {
           <td class="num hide-small">${formatCount(t.takes_up_space)}</td><td class="num hide-small">${formatCount(t.removed)}</td>
           <td class="hide-small">${t.delta_token_issued ? formatTime(t.delta_token_issued) : '<span class="muted">Never</span>'}</td></tr>
       </tbody>
-    </table>`;
+    </table>
+    ${scanIsRunning ? `<p class="muted">Count of items not on this computer will be shown after the local folder scan finishes.</p>`
+      : (t.items > t.on_computer ? `<p><a href="/reports/google-only">${formatCount(t.items - t.on_computer)} items aren't on this computer</a></p>` : "")
+        + (t.to_check ? `<p><a href="/reports/review-pairs">${formatCount(t.to_check)} pairings to review</a></p>` : "")}`;
 }
 
 async function refreshScrape() {
@@ -304,7 +320,7 @@ async function refreshScrape() {
     runningTimer.textContent = runStarted ? formatElapsed(runStarted) : "";
   }
   runStatus.innerHTML = s.running ? "" : runSummary(s.last_run) + deltaCheck(s.delta_check);
-  totalsDiv.innerHTML = totalsTable(s.totals);
+  totalsDiv.innerHTML = downloadAlbumsBanner(s.download_albums) + totalsTable(s.totals);
   if (s.running) scrapeTimer = setTimeout(refreshScrape, 2000);
   else if (waiting) scrapeTimer = setTimeout(refreshScrape, 60000);  // turn the buttons back on when the wait ends
 }
@@ -375,6 +391,7 @@ const scanBtn = document.getElementById("scan-btn");
 const scanRunning = document.getElementById("scan-running");
 let scanTimer = null;
 let scanStarted = null;  // the running scan's start time, for the timer
+let scanIsRunning = false;  // the "not on this computer" count is wrong until a scan finishes
 setInterval(() => {
   if (scanStarted) document.getElementById("scan-running-timer").textContent = formatElapsed(scanStarted);
 }, 1000);
@@ -424,12 +441,17 @@ function unreadableList(files, totals) {
 async function refreshScan() {
   const s = await api("GET", "/api/local-scan");
   const p = s.progress;
+  document.getElementById("computer-name").textContent = s.computer_name ? `: ${s.computer_name}` : "";
   scanBtn.disabled = s.running;
   addFolderBtn.disabled = s.running;
   for (const btn of foldersTable.querySelectorAll("button")) btn.disabled = s.running;
   scanRunning.hidden = !s.running;
   document.getElementById("scan-stop-btn").disabled = s.stopping;
   scanStarted = s.running ? p?.started : null;
+  if (scanIsRunning !== s.running) {
+    scanIsRunning = s.running;
+    refreshScrape().catch(err => showMessage(err.message, true));  // redraws the count under the account table
+  }
   if (s.running) {
     document.getElementById("scan-running-text").textContent = s.stopping ? "Stopping..."
       : p.total == null ? `Listing files... ${p.folder ?? ""}`

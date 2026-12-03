@@ -32,7 +32,7 @@
 
 <script src="/static/common.js"></script>
 <script>
-const TASK = { full: "Reading your whole library", changes: "Syncing" };
+const TASK = { full: "Reading your whole library", changes: "Syncing", album: "Putting the items missing from your computer into albums" };
 const progress = document.getElementById("progress");
 let timer = null;
 
@@ -41,7 +41,7 @@ async function refresh() {
     const s = await api("GET", "/api/scrape");
     if (s.running) {
       document.getElementById("what").textContent =
-        `${TASK[s.progress?.kind] ?? "Reading Google Photos"}. The app is using this browser to do it. Closing it stops the read.`;
+        `${TASK[s.progress?.kind] ?? "Reading Google Photos"}. The app is using this browser to do it. Closing it stops it.`;
       progress.textContent = progressText(s);
     }
   } catch {

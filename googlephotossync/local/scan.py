@@ -10,7 +10,6 @@ table, except in folders that can't be found right now (e.g. an unplugged drive)
 import getpass
 import hashlib
 import os
-import socket
 import threading
 from contextlib import closing
 from datetime import datetime, timezone
@@ -20,6 +19,7 @@ import pythoncom
 
 from .. import db, matching
 from . import folders
+from .computer import computer_id, computer_name
 from .details import kind_of, read_details
 
 SAVE_EVERY = 200  # files per database write; also how often progress is saved
@@ -28,10 +28,6 @@ _lock = threading.Lock()
 _running = False
 _stop_requested = threading.Event()
 _progress: dict = {}  # how far the current scan has got, for the web page
-
-
-def computer_name() -> str:
-    return socket.gethostname()
 
 
 def start() -> None:
@@ -54,8 +50,9 @@ def stop() -> None:
 
 
 def status() -> dict:
-    computer = computer_name()
+    computer = computer_id()
     return {
+        "computer_name": computer_name(),
         "running": _running,
         "stopping": _running and _stop_requested.is_set(),
         "progress": _progress if _running else None,
@@ -67,7 +64,7 @@ def status() -> dict:
 
 def _worker() -> None:
     global _running
-    computer, user = computer_name(), getpass.getuser()
+    computer, user = computer_id(), getpass.getuser()
     pythoncom.CoInitialize()  # Windows' file properties need this on every thread that uses them
     try:
         with closing(db.connect()) as conn:

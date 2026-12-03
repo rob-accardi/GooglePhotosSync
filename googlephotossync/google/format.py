@@ -28,6 +28,15 @@ ITEM_URL = "https://photos.google.com/photo/{media_key}"
 
 # --- Response envelope -------------------------------------------------------------
 
+class GoogleRefusedError(ValueError):
+    """Google answered, but refused the request: its answer has an error code instead of data
+    (e.g. 5, "not found", when adding an item it no longer has to an album). Retrying won't help."""
+
+    def __init__(self, rpcid: str, code: int):
+        super().__init__(f"Google Photos refused the request (error {code}).")
+        self.rpcid, self.code = rpcid, code
+
+
 def parse_batchexecute_response(text: str, rpcid: str):
     """Pull our request's data out of a batchexecute response.
 
@@ -40,6 +49,9 @@ def parse_batchexecute_response(text: str, rpcid: str):
         envelope = json.loads(line)
         if _get(envelope, 0, 1) == rpcid and isinstance(_get(envelope, 0, 2), str):
             return json.loads(envelope[0][2])
+        # a refusal: [["wrb.fr", "<rpcid>", null, null, null, [<code>], "generic"]]
+        if _get(envelope, 0, 1) == rpcid and isinstance(code := _get(envelope, 0, 5, 0), int):
+            raise GoogleRefusedError(rpcid, code)
     raise ValueError(f"No data for {rpcid} in Google's response")
 
 # --- Request IDs and request bodies ------------------------------------------------
@@ -49,6 +61,14 @@ RPC_ITEM_DETAILS = "EWgK9e"  # details for many items at once. Fills gaps left b
 RPC_ALBUMS_PAGE = "Z5xsfc"   # albums
 RPC_ALBUM_ITEMS = "snAcKc"   # items in one album
 RPC_CHANGES     = "gJL1hd"   # get changes since some point defined by a delta token
+# The only requests that change the account. From the Google Photos Toolkit (gptk.js
+# createEmptyAlbum and addItemsToAlbum); the Toolkit adds at most 500 items per request.
+RPC_CREATE_ALBUM = "OXvT9d"  # a new, empty album
+RPC_ADD_TO_ALBUM = "E1Cajb"  # add items to an album
+# remove items from an album (not from the library). Takes the IDs the album's own item list gives,
+# which can differ from the items' library IDs. There's no known request for deleting an album.
+RPC_REMOVE_FROM_ALBUM = "ycV3Nd"
+ADD_TO_ALBUM_BATCH_SIZE = 500
 
 ITEM_DETAILS_BATCH_SIZE = 5000
 ALBUMS_PAGE_SIZE = 75  # what the website asks for
@@ -99,6 +119,23 @@ def changes_request(token: str | None, next_page: str | None = None) -> list:
 
 def albums_page_request(page_id: str | None = None) -> list:
     return [page_id, None, None, None, 1, None, None, ALBUMS_PAGE_SIZE, [2], 5]
+
+
+def create_album_request(title: str) -> list:
+    return [title, None, 2]
+
+
+def parse_created_album(data) -> str:
+    """The new album's ID."""
+    return data[0][0]
+
+
+def add_to_album_request(album_key: str, media_keys: list[str]) -> list:
+    return [media_keys, album_key]
+
+
+def remove_from_album_request(album_item_keys: list[str]) -> list:
+    return [album_item_keys]
 
 
 def album_items_request(album_key: str, page_id: str | None = None, auth_key: str | None = None) -> list:

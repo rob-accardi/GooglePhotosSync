@@ -10,6 +10,8 @@ written into it) has a new fingerprint, so items left unpaired are matched by na
   photos: the same date taken (within NAME_MATCH_DATE_SECONDS), or the same width and height.
 
 Pairs are kept once found, even if a file changes later, until one side is deleted.
+Pairs the user unpaired (rejected_pairs) are never made again. Pairs the user made by hand
+(method "manual") are added by db.pair_by_hand, not here.
 Runs after each folder scan and each Google run, for every account on this computer.
 """
 
@@ -35,6 +37,8 @@ def run(conn: sqlite3.Connection, computer: str) -> int:
 
     paired = {(r["account"], r["media_key"]) for r in conn.execute(
         "SELECT DISTINCT account, media_key FROM matches WHERE computer = ?", (computer,))}
+    rejected = {(r["account"], r["media_key"], r["path"]) for r in conn.execute(
+        "SELECT account, media_key, path FROM rejected_pairs WHERE computer = ?", (computer,))}
     by_fingerprint: dict[str, list[sqlite3.Row]] = {}
     by_name: dict[str, list[sqlite3.Row]] = {}
     for f in conn.execute("SELECT path, name, kind, sha1, duration_ms, media_created, width, height "
@@ -48,10 +52,11 @@ def run(conn: sqlite3.Connection, computer: str) -> int:
                           "width, height FROM google_items WHERE removed IS NULL"):
         if (g["account"], g["media_key"]) in paired:
             continue
-        files = by_fingerprint.get(_dedup_key_to_sha1(g["dedup_key"]), [])
+        allowed = lambda f: (g["account"], g["media_key"], f["path"]) not in rejected
+        files = [f for f in by_fingerprint.get(_dedup_key_to_sha1(g["dedup_key"]), []) if allowed(f)]
         method = "fingerprint"
         if not files and g["file_name"]:
-            files = [f for f in by_name.get(g["file_name"].lower(), []) if _same_by_name(g, f)]
+            files = [f for f in by_name.get(g["file_name"].lower(), []) if allowed(f) and _same_by_name(g, f)]
             method = "name"
         new += [(g["account"], g["media_key"], computer, f["path"], method, now) for f in files]
 

@@ -40,3 +40,20 @@ aside.help b { color: var(--fg); font-weight: 600; }
 
 @media (max-width: 900px) { .row { grid-template-columns: 1fr; } }
 @media (max-width: 600px) { .hide-small { display: none; } .actions { flex-wrap: wrap; } }
+
+/* report pages (report.js): a narrower help box, to give the table more room */
+.row.report-row { grid-template-columns: minmax(0, 1fr) 220px; }
+/* report pages (report.js): fixed column widths and wrapping, so a table never runs past its box */
+table.report { table-layout: fixed; }
+table.report td { vertical-align: top; overflow-wrap: anywhere; }
+table.report th[data-sort] { cursor: pointer; user-select: none; }
+table.report th[data-sort]:hover { color: var(--fg); }
+table.report th .arrow { color: var(--accent); }
+.pager { display: flex; align-items: center; gap: 10px; margin-top: 12px; }
+.pager:empty { display: none; }
+.space { color: var(--muted); }
+.desc { color: var(--muted); font-size: 13px; }
+.banner { border: 1px solid var(--border); border-left: 3px solid var(--accent); border-radius: 6px;
+          padding: 10px 14px; margin: 16px 0 0; }
+a.button { display: inline-block; text-decoration: none; padding: 4px 10px; border: 1px solid var(--border); border-radius: 6px; }
+a.button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }

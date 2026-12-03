@@ -50,6 +50,12 @@ function progressText(s) {
       : `Album ${formatCount(Math.min(p.albums_done + 1, p.albums_total))} of ${formatCount(p.albums_total)}`;
   }
   if (p?.kind === "changes") return "Syncing...";
+  if (p?.kind === "album") {
+    if (p.phase === "emptying") return `Emptying ${p.old_title ?? "an album"} from your last Make albums: ${formatCount(p.removed)} of ${formatCount(p.old_total)}`;
+    if (p.phase === "adding") return `Album ${p.album} of ${p.albums}: ${formatCount(p.added)} of ${formatCount(p.total)} items added`;
+    if (p.phase === "checking") return "Checking the albums from your last Make albums...";
+    return "Starting...";
+  }
   const count = p?.expected
     ? `${formatCount(p.items)} of about ${formatCount(p.expected)} items (${Math.min(99, Math.floor(100 * p.items / p.expected))}%)`
     : `${formatCount(p?.items)} items`;

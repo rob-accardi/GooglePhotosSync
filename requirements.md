@@ -21,6 +21,7 @@ Based on my old C# VideoScraper project (videos only), which became defunct afte
 
 ## 4. Reports
 - 4.1 On Google but not on the computer, with likely matches suggested (same name but different length, similar name, or different file extension).
+  - 4.1.1 Add the items missing from the computer to Google Photos albums, then give a link to each album so the user can download it as a zip (or have the app's browser download it). Split the items so each album stays under Google's 20,000-item limit and a manageable zip size. Reuse the same albums each time, emptying them first after asking. These are the app's only changes to the Google account; the items themselves aren't touched.
 - 4.2 On the computer but not on Google, with the same kinds of suggestions.
 - 4.3 Matched pairs whose size, duration or date differ (e.g. a copy that was re-encoded).
 - 4.4 Matched pairs where only one side has a description.
@@ -34,6 +35,9 @@ Based on my old C# VideoScraper project (videos only), which became defunct afte
 - 5.1 For matched pairs, write Google's description and date taken into the local file's embedded details. Choose which of those fields to copy.
 - 5.2 Skip a field if both sides already match or Google has no value.
 - 5.3 Re-read the file afterwards and update the database.
+
+## 5a. Delete items
+- 5a.1 Delete an item from both Google Photos and the computer in one step: the Google item and its paired local file(s).
 
 ## 6. Automated Google Photos access
 - 6.1 Scrape Google Photos through an automated browser (Playwright) with a saved login. No Google API or OAuth.

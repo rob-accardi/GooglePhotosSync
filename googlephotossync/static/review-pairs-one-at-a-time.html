@@ -1,0 +1,176 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Review pairings one at a time - Google Photos Sync</title>
+<link rel="stylesheet" href="/static/style.css">
+<style>
+  #top { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 12px; }
+  #compare { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 16px; align-items: start; }
+  @media (max-width: 900px) { #compare { grid-template-columns: 1fr; } }
+  .side h3 { font-size: 13px; color: var(--muted); margin: 0 0 8px; text-transform: uppercase; letter-spacing: .04em; }
+  .pic { width: 100%; max-width: 400px; height: 300px; object-fit: contain; background: var(--bg);
+         border: 1px solid var(--border); border-radius: 6px; display: block; }
+  .nopic { width: 100%; max-width: 400px; height: 300px; display: flex; align-items: center; justify-content: center;
+           text-align: center; padding: 16px; box-sizing: border-box; background: var(--bg);
+           border: 1px solid var(--border); border-radius: 6px; color: var(--muted); font-size: 13px; }
+  .facts { margin-top: 8px; font-size: 14px; overflow-wrap: anywhere; }
+  .facts div { margin-bottom: 2px; }
+  #decide { display: flex; gap: 8px; margin-top: 16px; flex-wrap: wrap; align-items: center; }
+  #decide button { padding: 6px 14px; }
+  #item-status { font-weight: 600; }
+  #done[hidden], #compare[hidden], #top[hidden], #decide[hidden], #top button[hidden] { display: none; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>Review pairings one at a time</h1>
+    <a href="/reports/review-pairs">Back to Review pairings</a>
+  </header>
+
+  <section>
+    <div id="message"></div>
+    <div id="top">
+      <span id="position"></span>
+      <span id="item-status"></span>
+      <button id="prev-btn">Previous</button>
+      <button id="skip-btn">Skip</button>
+      <button id="next-btn" hidden>Next</button>
+    </div>
+    <div id="compare" hidden>
+      <div class="side">
+        <h3>On Google Photos</h3>
+        <div id="google"></div>
+      </div>
+      <div class="side">
+        <h3>On this computer</h3>
+        <div id="local"></div>
+      </div>
+    </div>
+    <div id="decide" hidden>
+      <span id="how" class="muted"></span>
+      <button class="primary" id="same-btn">Same photo</button>
+      <button id="unpair-btn">Not the same</button>
+    </div>
+    <p id="done" hidden>That was the last pair. <a href="#" id="back-to-last">Go back to it</a> or <a href="/reports/review-pairs">back to Review pairings</a>. Skipped pairs stay in Review pairings.</p>
+  </section>
+</main>
+
+<script src="/static/common.js"></script>
+<script src="/static/report.js"></script>
+<script>
+// pairs not yet checked, newest first. Decided pairs stay in the list with pair.decided =
+// "same" | "unpaired" (or pair.skipped), so going back shows what was done.
+let queue = [];
+let index = 0;
+
+// The app's browser window fetches Google's picture (Google won't let it show on other sites' pages).
+async function loadGooglePicture(pair) {
+  const box = () => document.getElementById("google-pic");
+  try {
+    const res = await fetch(`/api/google-items/${encodeURIComponent(pair.media_key)}/picture`);
+    if (!res.ok) throw new Error((await res.json().catch(() => ({}))).detail || res.statusText);
+    const url = URL.createObjectURL(await res.blob());
+    if (queue[index] === pair && box()) box().outerHTML = `<img class="pic" alt="" src="${url}">`;
+  } catch (err) {
+    if (queue[index] === pair && box()) box().innerHTML = `${escapeHtml(err.message)}<br><a href="https://photos.google.com/photo/${
+      escapeHtml(pair.media_key)}" target="_blank" rel="noopener">Open it in Google Photos</a>`;
+  }
+}
+
+function facts(x) {
+  return [formatDay(x.taken_utc ?? x.media_created), shape(x), formatMB(x.size)].filter(Boolean).join(" · ");
+}
+
+function show() {
+  const done = index >= queue.length;
+  for (const id of ["compare", "top", "decide"]) document.getElementById(id).hidden = done;
+  document.getElementById("done").hidden = !done;
+  if (done) return;
+  const pair = queue[index];
+  const counts = { same: 0, unpaired: 0, skipped: 0 };
+  for (const p of queue) {
+    if (p.decided) counts[p.decided]++;
+    else if (p.skipped) counts.skipped++;
+  }
+  document.getElementById("position").textContent = `Pair ${formatCount(index + 1)} of ${formatCount(queue.length)}
+    (${formatCount(counts.same)} same, ${formatCount(counts.unpaired)} unpaired, ${formatCount(counts.skipped)} skipped) ·`;
+  const status = document.getElementById("item-status");
+  status.textContent = pair.decided === "same" ? "This pair: same" : pair.decided === "unpaired" ? "This pair: unpaired"
+    : pair.skipped ? "This pair: skipped" : "";
+  status.className = pair.decided === "same" ? "ok" : "muted";
+  document.getElementById("prev-btn").disabled = index === 0;
+  // once a pair is decided, moving on is "Next" rather than "Skip"
+  document.getElementById("skip-btn").hidden = !!pair.decided;
+  document.getElementById("next-btn").hidden = !pair.decided;
+  document.getElementById("google").innerHTML = `
+    <div class="nopic" id="google-pic">Getting the picture from Google Photos...</div>
+    <div class="facts">
+      <div>${googleLink(pair)}</div>
+      <div class="muted">${facts(pair)}</div>
+      ${pair.description ? `<div>Description: ${escapeHtml(pair.description)}</div>` : ""}
+    </div>`;
+  loadGooglePicture(pair);
+  const f = pair.local;
+  document.getElementById("local").innerHTML = `
+    <img class="pic" alt="" src="/api/local-files/thumbnail?path=${encodeURIComponent(f.path)}"
+      onerror="this.outerHTML = '<div class=&quot;nopic&quot;>Windows has no picture for this file.</div>'">
+    <div class="facts">
+      <div>${pathLink(f.path)}</div>
+      <div class="muted">${facts(f)}</div>
+      ${f.title ? `<div>Title: ${escapeHtml(f.title)}</div>` : ""}
+    </div>`;
+  document.getElementById("how").textContent = `Paired by: ${pair.how.charAt(0).toLowerCase() + pair.how.slice(1)}.`;
+  const sameBtn = document.getElementById("same-btn");
+  sameBtn.textContent = pair.kind === "video" ? "Same video" : "Same photo";
+  sameBtn.hidden = document.getElementById("unpair-btn").hidden = !!pair.decided;
+  for (const b of document.querySelectorAll("#decide button")) b.disabled = false;
+}
+
+async function load() {
+  try {
+    const report = await api("GET", "/api/reports/review-pairs");
+    queue = report.pairs.filter(p => !p.checked)
+                        .sort((a, b) => (b.taken_utc ?? "").localeCompare(a.taken_utc ?? ""));
+    // ?item=<media key>&path=<file>: start at that pair (the Review button on a report row)
+    const params = new URLSearchParams(location.search);
+    index = Math.max(0, queue.findIndex(p => p.media_key === params.get("item") && p.local.path === params.get("path")));
+  } catch (err) {
+    showMessage(err.message, true);
+    return;
+  }
+  if (!queue.length) {
+    document.getElementById("done").hidden = false;
+    document.getElementById("done").textContent = "Nothing to review.";
+    return;
+  }
+  show();
+}
+
+async function decide(url, decision) {
+  const pair = queue[index];
+  for (const b of document.querySelectorAll("#decide button")) b.disabled = true;
+  try {
+    await api("POST", url, { media_key: pair.media_key, path: pair.local.path });
+    pair.decided = decision;
+    index++;
+    showMessage("");
+  } catch (err) {
+    showMessage(err.message, true);
+  }
+  show();
+}
+
+document.getElementById("local").addEventListener("click", e => openLocalFile(e));
+document.getElementById("same-btn").addEventListener("click", () => decide("/api/pairs/check", "same"));
+document.getElementById("unpair-btn").addEventListener("click", () => decide("/api/pairs/unpair", "unpaired"));
+document.getElementById("skip-btn").addEventListener("click", () => { queue[index].skipped = true; index++; showMessage(""); show(); });
+document.getElementById("next-btn").addEventListener("click", () => { index++; showMessage(""); show(); });
+document.getElementById("prev-btn").addEventListener("click", () => { index = Math.max(0, index - 1); showMessage(""); show(); });
+document.getElementById("back-to-last").addEventListener("click", e => { e.preventDefault(); index = queue.length - 1; show(); });
+load();
+</script>
+</body>
+</html>

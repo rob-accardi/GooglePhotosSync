@@ -125,6 +125,18 @@ class GooglePhotosClient:
             changes.next_page = more.next_page
         return changes
 
+    def create_album(self, title: str) -> str:
+        """Make a new, empty album; returns its ID."""
+        return gf.parse_created_album(self._send(gf.RPC_CREATE_ALBUM, gf.create_album_request(title)))
+
+    def add_to_album(self, album_key: str, media_keys: list[str]) -> None:
+        """At most gf.ADD_TO_ALBUM_BATCH_SIZE items."""
+        self._send(gf.RPC_ADD_TO_ALBUM, gf.add_to_album_request(album_key, media_keys))
+
+    def remove_from_album(self, album_item_keys: list[str]) -> None:
+        """At most gf.ADD_TO_ALBUM_BATCH_SIZE items, by the IDs the album's item list gave."""
+        self._send(gf.RPC_REMOVE_FROM_ALBUM, gf.remove_from_album_request(album_item_keys))
+
     def _send(self, rpcid: str, payload: list):
         """Send one request, retrying on failure (Google sometimes returns empty or error responses).
         A 429 is not retried; it raises RateLimitedError straight away."""
@@ -139,6 +151,9 @@ class GooglePhotosClient:
                 if not 200 <= response["status"] < 300:
                     raise _HttpError(response)
                 return gf.parse_batchexecute_response(response["text"], rpcid)
+            except gf.GoogleRefusedError as e:
+                self._log_error(self._error_details(rpcid, attempt, e, response, None))
+                raise  # a clear answer from Google; retrying won't change it
             except (PlaywrightError, ValueError, _HttpError) as e:
                 if self._page.is_closed():
                     raise WindowClosedError() from e  # not a Google problem; retrying can't help

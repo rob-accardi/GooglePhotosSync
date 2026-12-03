@@ -1,0 +1,197 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Review match suggestions - Google Photos Sync</title>
+<link rel="stylesheet" href="/static/style.css">
+<style>
+  #top { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 12px; }
+  #compare { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); gap: 16px; align-items: start; }
+  @media (max-width: 900px) { #compare { grid-template-columns: 1fr; } }
+  .side h3 { font-size: 13px; color: var(--muted); margin: 0 0 8px; text-transform: uppercase; letter-spacing: .04em; }
+  .pic { width: 100%; max-width: 400px; height: 300px; object-fit: contain; background: var(--bg);
+         border: 1px solid var(--border); border-radius: 6px; display: block; }
+  .nopic { width: 100%; max-width: 400px; height: 300px; display: flex; align-items: center; justify-content: center;
+           text-align: center; padding: 16px; box-sizing: border-box; background: var(--bg);
+           border: 1px solid var(--border); border-radius: 6px; color: var(--muted); font-size: 13px; }
+  .facts { margin-top: 8px; font-size: 14px; overflow-wrap: anywhere; }
+  .facts div { margin-bottom: 2px; }
+  .candidate { border: 1px solid var(--border); border-radius: 8px; padding: 12px; margin-bottom: 12px;
+               display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 12px; }
+  @media (max-width: 1100px) { .candidate { grid-template-columns: 1fr; } }
+  .decide { display: flex; gap: 8px; margin-top: 10px; flex-wrap: wrap; }
+  .decide button { padding: 6px 14px; }
+  .reason { margin-top: 6px; }
+  .status { margin-top: 10px; font-weight: 600; }
+  #item-status { font-weight: 600; }
+  #done[hidden], #compare[hidden], #top[hidden], #top button[hidden] { display: none; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>Review match suggestions</h1>
+    <a href="/reports/google-only">Back to Only on Google</a>
+  </header>
+
+  <section>
+    <div id="message"></div>
+    <div id="top">
+      <span id="position"></span>
+      <span id="item-status"></span>
+      <button id="prev-btn">Previous</button>
+      <button id="skip-btn">Skip</button>
+      <button id="next-btn" hidden>Next</button>
+    </div>
+    <div id="compare" hidden>
+      <div class="side">
+        <h3>On Google Photos</h3>
+        <div id="google"></div>
+      </div>
+      <div class="side">
+        <h3>Possible matches on this computer</h3>
+        <div id="candidates"></div>
+      </div>
+    </div>
+    <p id="done" hidden>That was the last item. <a href="#" id="back-to-last">Go back to it</a> or <a href="/reports/google-only">back to Only on Google</a>. Skipped items stay in Only on Google.</p>
+  </section>
+</main>
+
+<script src="/static/common.js"></script>
+<script src="/static/report.js"></script>
+<script>
+// items with match suggestions, newest first. Decided items stay in the list, with
+// item.decided = { path: "paired" | "rejected" } and item.skipped, so going back shows what was done.
+let queue = [];
+let index = 0;
+
+// The app's browser window fetches Google's picture (Google won't let it show on other sites' pages),
+// so it's loaded here with fetch(), to show the reason if it can't be had.
+function googlePicture(item) {
+  return `<div class="nopic" id="google-pic">Getting the picture from Google Photos...</div>`;
+}
+
+async function loadGooglePicture(item) {
+  const box = () => document.getElementById("google-pic");
+  try {
+    const res = await fetch(`/api/google-items/${encodeURIComponent(item.media_key)}/picture`);
+    if (!res.ok) throw new Error((await res.json().catch(() => ({}))).detail || res.statusText);
+    const url = URL.createObjectURL(await res.blob());
+    if (queue[index] === item && box()) box().outerHTML = `<img class="pic" alt="" src="${url}">`;
+  } catch (err) {
+    if (queue[index] === item && box()) box().innerHTML = `${escapeHtml(err.message)}<br><a href="https://photos.google.com/photo/${
+      escapeHtml(item.media_key)}" target="_blank" rel="noopener">Open it in Google Photos</a>`;
+  }
+}
+
+function localPicture(path) {
+  return `<img class="pic" alt="" src="/api/local-files/thumbnail?path=${encodeURIComponent(path)}"
+    onerror="this.outerHTML = '<div class=&quot;nopic&quot;>Windows has no picture for this file.</div>'">`;
+}
+
+function facts(x) {
+  return [formatDay(x.taken_utc ?? x.media_created), shape(x), formatMB(x.size)].filter(Boolean).join(" · ");
+}
+
+function show() {
+  const done = index >= queue.length;
+  document.getElementById("done").hidden = !done;
+  document.getElementById("compare").hidden = done;
+  document.getElementById("top").hidden = done;
+  if (done) return;
+  const item = queue[index];
+  const decided = item.decided ??= {};
+  const pairedPath = Object.keys(decided).find(path => decided[path] === "paired");
+  const finished = pairedPath || item.suggestions.every(f => decided[f.path]);
+  const counts = { paired: 0, notSame: 0, skipped: 0 };
+  for (const i of queue) {
+    const d = Object.values(i.decided ?? {});
+    if (d.includes("paired")) counts.paired++;
+    else if (d.length && d.length === i.suggestions.length) counts.notSame++;
+    else if (i.skipped) counts.skipped++;
+  }
+  document.getElementById("position").textContent = `Item ${formatCount(index + 1)} of ${formatCount(queue.length)}
+    (${formatCount(counts.paired)} paired, ${formatCount(counts.notSame)} not the same, ${formatCount(counts.skipped)} skipped) ·`;
+  const status = document.getElementById("item-status");
+  status.textContent = pairedPath ? "This item: paired" : finished ? "This item: no match" : item.skipped ? "This item: skipped" : "";
+  status.className = pairedPath ? "ok" : "muted";
+  document.getElementById("prev-btn").disabled = index === 0;
+  // once an item is decided, moving on is "Next" rather than "Skip"
+  document.getElementById("skip-btn").hidden = !!finished;
+  document.getElementById("next-btn").hidden = !finished;
+  document.getElementById("google").innerHTML = `
+    ${googlePicture(item)}
+    <div class="facts">
+      <div>${googleLink(item)}</div>
+      <div class="muted">${facts(item)}</div>
+      ${item.description ? `<div>Description: ${escapeHtml(item.description)}</div>` : ""}
+    </div>`;
+  loadGooglePicture(item);
+  document.getElementById("candidates").innerHTML = item.suggestions.map(f => `
+    <div class="candidate">
+      ${localPicture(f.path)}
+      <div class="facts">
+        <div>${pathLink(f.path)}</div>
+        <div class="muted">${facts(f)}</div>
+        ${f.title ? `<div>Title: ${escapeHtml(f.title)}</div>` : ""}
+        <div class="reason"><b>${escapeHtml(f.reason)}</b></div>
+        ${decided[f.path] === "paired" ? `<div class="status ok">Paired. To undo it, go to Review pairings and tick Show pairs you approved.</div>`
+          : decided[f.path] === "rejected" ? `<div class="status muted">Not the same. It won't be suggested for this item again.</div>`
+          : pairedPath ? "" : `<div class="decide">
+          <button class="primary" data-decide="accept" data-path="${escapeHtml(f.path)}">Same ${item.kind === "video" ? "video" : "photo"}</button>
+          <button data-decide="reject" data-path="${escapeHtml(f.path)}">Not the same</button>
+        </div>`}
+      </div>
+    </div>`).join("");
+}
+
+
+async function load() {
+  try {
+    const report = await api("GET", "/api/reports/google-only");
+    queue = report.items.filter(i => i.suggestions.length)
+                        .sort((a, b) => (b.taken_utc ?? "").localeCompare(a.taken_utc ?? ""));
+    // ?item=<media key>: start at that item (the Review button on a report row)
+    const start = new URLSearchParams(location.search).get("item");
+    index = Math.max(0, queue.findIndex(i => i.media_key === start));
+  } catch (err) {
+    showMessage(err.message, true);
+    return;
+  }
+  show();
+}
+
+document.getElementById("candidates").addEventListener("click", async e => {
+  if (await openLocalFile(e)) return;
+  const btn = e.target.closest("button[data-decide]");
+  if (!btn) return;
+  const item = queue[index];
+  const pair = { media_key: item.media_key, path: btn.dataset.path };
+  for (const b of document.querySelectorAll("#candidates button")) b.disabled = true;
+  try {
+    if (btn.dataset.decide === "accept") {
+      await api("POST", "/api/pairs", { pairs: [pair] });
+      item.decided[pair.path] = "paired";
+      index++;
+    } else {
+      await api("POST", "/api/pairs/reject", pair);
+      item.decided[pair.path] = "rejected";
+      if (item.suggestions.every(f => item.decided[f.path])) index++;  // nothing left to decide for this item
+    }
+    showMessage("");
+  } catch (err) {
+    showMessage(err.message, true);
+  }
+  show();
+});
+
+document.getElementById("skip-btn").addEventListener("click", () => { queue[index].skipped = true; index++; showMessage(""); show(); });
+document.getElementById("next-btn").addEventListener("click", () => { index++; showMessage(""); show(); });
+document.getElementById("prev-btn").addEventListener("click", () => { index = Math.max(0, index - 1); showMessage(""); show(); });
+
+document.getElementById("back-to-last").addEventListener("click", e => { e.preventDefault(); index = queue.length - 1; show(); });
+load();
+</script>
+</body>
+</html>

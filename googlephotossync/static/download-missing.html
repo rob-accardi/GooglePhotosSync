@@ -1,0 +1,195 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Download missing items - Google Photos Sync</title>
+<link rel="stylesheet" href="/static/style.css">
+<style>
+  #make { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin: 12px 0; }
+  #make[hidden], #running[hidden], #ask[hidden], #resume[hidden] { display: none; }
+  #ask, #resume { border: 1px solid var(--border); border-left: 3px solid var(--accent); border-radius: 6px;
+         padding: 10px 14px; margin: 12px 0; }
+  #ask .actions, #resume .actions { margin-top: 8px; }
+  button.danger { background: var(--bad); border-color: var(--bad); color: #fff; }
+  #running { display: flex; align-items: center; gap: 10px; margin: 12px 0; }
+  .spinner { width: 14px; height: 14px; border: 2px solid var(--border); border-top-color: var(--accent);
+             border-radius: 50%; animation: spin .8s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  #last { margin-top: 16px; }
+  #last ol { margin: 6px 0 0; padding-left: 20px; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>Download missing items</h1>
+    <a href="/reports/google-only">Back to Only on Google</a>
+    <a href="/">Main page</a>
+  </header>
+
+  <div class="row report-row">
+  <section>
+    <div id="message"></div>
+    <p id="counts"></p>
+    <div id="make" hidden>
+      <button class="primary" id="make-btn">Make albums</button>
+    </div>
+    <div id="resume" class="choice" hidden>
+      <p id="resume-text" style="margin: 0"></p>
+      <div class="actions">
+        <button class="primary" id="continue-btn">Continue</button>
+        <button id="restart-btn">Start over</button>
+      </div>
+    </div>
+    <div id="ask" hidden>
+      <p id="ask-text" style="margin: 0"></p>
+      <div class="actions">
+        <button class="primary" id="empty-btn">Empty them and add the missing items</button>
+        <button id="cancel-btn">Cancel</button>
+      </div>
+    </div>
+    <div id="running" hidden>
+      <span class="spinner"></span>
+      <button class="danger" id="stop-btn">Stop</button>
+      <span id="running-text"></span>
+    </div>
+    <div id="last"></div>
+  </section>
+  <aside class="help">
+    <h3>How this works</h3>
+    <p>Google Photos can download a whole album as one zip file. So the app puts every item that's
+      missing from this computer into albums in your Google account, and you download those albums.</p>
+    <p>The items are split into albums of up to 5 GB, oldest first, so no single download gets too big.</p>
+    <p>The app reuses the same albums every time. If they still hold items from last time, the app asks
+      before emptying them.</p>
+    <p>Your photos and videos aren't changed or moved. Adding them to the album or emptying it doesn't
+      remove them from your library or from other albums.</p>
+    <p>Items with a match suggestion are left out until you accept or reject it in
+      <a href="/reports/google-only">Only on Google</a>.</p>
+    <p>After unzipping the files into a folder the app scans, click <b>Scan folders</b> on the main page.
+      They'll be paired with their Google copies.</p>
+  </aside>
+  </div>
+</main>
+
+<script src="/static/common.js"></script>
+<script>
+const makeBtn = document.getElementById("make-btn");
+const stopBtn = document.getElementById("stop-btn");
+let timer = null;
+// the run whose question the user cancelled, so it isn't asked again on the next check
+const ASK_KEY = "downloadAlbumCancelled";
+
+function gb(bytes) {
+  return bytes >= 1e9 ? `${(bytes / 1e9).toFixed(1)} GB` : `${Math.max(1, Math.round(bytes / 1e6))} MB`;
+}
+
+function albumLink(a, text) {
+  return `<a href="https://photos.google.com/album/${encodeURIComponent(a.album_key)}" target="_blank" rel="noopener">${text}</a>`;
+}
+
+// what the last run did: one row per album, with a link to download it
+function lastRun(r) {
+  if (!r || r.status === "running" || r.status === "waiting") return "";
+  const when = formatTime(r.finished ?? r.started);
+  const rows = r.albums.map(a => `<tr>
+      <td>${a.album_key ? albumLink(a, escapeHtml(a.title)) : escapeHtml(a.title)}</td>
+      <td class="num">${formatCount(a.items_added)}${a.items_added < a.items_total ? ` of ${formatCount(a.items_total)}` : ""}</td>
+      <td class="num">${gb(a.size_total)}</td></tr>`).join("");
+  const table = `<table style="margin: 8px 0"><thead><tr><th>Album</th><th class="num">Items</th><th class="num">Size</th></tr></thead>
+    <tbody>${rows}</tbody></table>`;
+  const skipped = r.skipped?.length ? `<p class="muted">Google wouldn't add ${formatCount(r.skipped.length)}
+      ${r.skipped.length === 1 ? "item" : "items"}, perhaps deleted since your last <b>Sync now</b>:
+      ${r.skipped.map(i => `<a href="https://photos.google.com/photo/${encodeURIComponent(i.media_key)}" target="_blank"
+        rel="noopener">${escapeHtml(i.file_name ?? i.media_key)}</a>`).join(", ")}</p>` : "";
+  if (r.status !== "done") {
+    return `<p class="${r.status === "failed" ? "bad" : "muted"}">Filling the albums ${r.status === "stopped" ? "stopped" : "failed"}
+      ${when}${r.error ? `: ${escapeHtml(r.error)}` : "."}</p>${table}${skipped}`;
+  }
+  return `<p class="ok">Filled ${r.albums.length === 1 ? "the album" : `${r.albums.length} albums`} ${when}.</p>${table}${skipped}
+    <p>To download each album:</p>
+    <ol>
+      <li>Click its name above to open it in Google Photos.</li>
+      <li>Click <b>⋮</b> (More options) at the top right, then <b>Download all</b>.</li>
+      <li>Unzip the download into one of the folders this app scans.</li>
+    </ol>`;
+}
+
+async function refresh() {
+  let s;
+  try {
+    s = await api("GET", "/api/download-missing");
+  } catch (err) {
+    showMessage(err.message, true);
+    return;
+  }
+  document.getElementById("counts").innerHTML = (s.items
+      ? `<b>${formatCount(s.items)}</b> items in ${escapeHtml(s.account)} are missing from this computer,
+         about <b>${gb(s.size)}</b> in all.${s.albums.length > 1 ? ` They'll be split into ${s.albums.length} albums
+         of up to 5 GB each, so each download stays a manageable size.` : ""}`
+      : "No items are missing from this computer, apart from any with a match suggestion.")
+    + (s.left_out ? ` ${formatCount(s.left_out)} items with a match suggestion are left out.` : "");
+  const blocked = s.busy && !s.running && s.busy !== "showing pictures" ? "The app is busy with this account. Wait for it to finish."
+    : s.rate_limited_until ? `Google asked the app to slow down. Try again after ${formatTime(s.rate_limited_until)}.` : "";
+  const asking = !s.running && s.last?.status === "waiting" && localStorage.getItem(ASK_KEY) !== String(s.last.run_id);
+  document.getElementById("ask").hidden = !asking;
+  if (asking) {
+    const old = s.last.albums;
+    document.getElementById("ask-text").innerHTML = `${old.length === 1 ? "This album still has items" : "These albums still have items"}
+      from last time: ${old.map(a => `${albumLink(a, escapeHtml(a.title))} (${formatCount(a.old_items)})`).join(", ")}.
+      Have you downloaded them?`;
+    document.getElementById("cancel-btn").dataset.runId = s.last.run_id;
+  }
+  const resuming = !s.running && !asking && s.can_continue;
+  document.getElementById("resume").hidden = !resuming;
+  if (resuming) {
+    const full = s.last.albums.filter(a => a.items_added >= a.items_total).length;
+    document.getElementById("resume-text").innerHTML = `Filling the albums stopped partway.
+      ${full ? `${full === 1 ? "Album 1 is" : `Albums 1–${full} are`} done. ` : ""}<b>Continue</b> fills the rest
+      and leaves ${full ? "the done ones" : "what's there"} as they are. <b>Start over</b> empties them all and fills them again.`;
+  }
+  document.getElementById("make").hidden = s.running || asking || resuming || !s.items;
+  makeBtn.disabled = !!blocked;
+  makeBtn.title = blocked;
+  document.getElementById("running").hidden = !s.running;
+  stopBtn.disabled = s.stopping;
+  if (s.running) {
+    const p = s.progress;
+    document.getElementById("running-text").textContent = progressText({ ...s, progress: { ...p, kind: "album" } });
+  }
+  document.getElementById("last").innerHTML = (blocked ? `<p class="muted">${escapeHtml(blocked)}</p>` : "") + lastRun(s.last);
+  clearTimeout(timer);
+  if (s.running || s.busy) timer = setTimeout(refresh, 2000);
+}
+
+async function makeAlbum(btn, emptyOld, carryOn) {
+  btn.disabled = true;
+  try {
+    await api("POST", "/api/download-missing", { empty_old: emptyOld, carry_on: !!carryOn });
+    showMessage("A new window is opening to fill the albums. Don't close it.");
+  } catch (err) {
+    showMessage(err.message, true);
+  }
+  btn.disabled = false;
+  refresh();
+}
+
+makeBtn.addEventListener("click", () => makeAlbum(makeBtn, false));
+document.getElementById("continue-btn").addEventListener("click", e => makeAlbum(e.target, false, true));
+document.getElementById("restart-btn").addEventListener("click", e => makeAlbum(e.target, true));  // its text already says it empties them
+document.getElementById("empty-btn").addEventListener("click", e => makeAlbum(e.target, true));
+document.getElementById("cancel-btn").addEventListener("click", e => {
+  localStorage.setItem(ASK_KEY, e.target.dataset.runId);
+  refresh();
+});
+
+stopBtn.addEventListener("click", async () => {
+  await api("POST", "/api/scrape/stop");
+  refresh();
+});
+
+refresh();
+</script>
+</body>
+</html>

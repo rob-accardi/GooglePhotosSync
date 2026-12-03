@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Review pairings - Google Photos Sync</title>
+<link rel="stylesheet" href="/static/style.css">
+<style>
+  #summary { margin: 0 0 12px; }
+  #report .c-item { width: 22%; } #report .c-file { width: 30%; } #report .c-how { width: 13%; }
+  #report .c-date { width: 11%; } #report .c-shape { width: 9%; } #report .c-size { width: 8%; }
+  #report .c-unpair { width: 7%; }
+  .side { color: var(--muted); font-size: 12px; }
+  #top-actions[hidden] { display: none; }
+  td.nowrap { white-space: nowrap; }  /* keep "May 16, 2009" and "4.2 MB" on one line */
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>Review pairings</h1>
+    <a href="/">Back to main page</a>
+  </header>
+
+  <div class="row report-row">
+  <section>
+    <div id="message"></div>
+    <p id="summary"></p>
+    <p class="actions" id="top-actions"><a href="/reports/review-pairs/one-at-a-time" class="button primary">Review one at a time</a>
+      <label class="small muted" style="align-self: center"><input type="checkbox" id="show-checked">
+        Show pairs you approved <span id="checked-count"></span></label></p>
+    <table id="report" class="report"></table>
+    <div id="pager" class="pager"></div>
+  </section>
+  <aside class="help">
+    <h3>Review pairings</h3>
+    <p>These are files being treated as the same photo or video, even though they aren't an exact match.</p>
+    <p><b>How paired</b> says why: the same name and length (videos), the same name and date or resolution
+      (photos), or paired by you in <a href="/reports/google-only">Only on Google</a>.</p>
+    <p>Exact copies are paired too, but aren't listed here, since there's nothing to review.</p>
+    <p><b>Review one at a time</b> shows the two pictures side by side, one pair at a time. Click <b>Same photo</b>
+      (or <b>Same video</b>) to approve a pair, so it leaves this list, or <b>Not the same</b> to unpair it. Pairs you made by hand count as approved.</p>
+    <p>If a pair is wrong, click <b>Unpair</b>. The app won't pair those two again.</p>
+    <p>Click an item's name to open it in Google Photos. Click a file name to open the file on this
+      computer. Click a column heading to sort by it; click again to reverse.</p>
+  </aside>
+  </div>
+</main>
+
+<script src="/static/common.js"></script>
+<script src="/static/report.js"></script>
+<script>
+const table = document.getElementById("report");
+let report = null;
+
+// a value from each side, e.g. "Google  May 16, 2009" over "Here  May 16, 2009"
+function both(google, here) {
+  return `<div><span class="side">Google</span> ${google || '<span class="muted">none</span>'}</div>
+          <div><span class="side">Here</span> ${here || '<span class="muted">none</span>'}</div>`;
+}
+
+const reportTable = new ReportTable({
+  table,
+  pager: document.getElementById("pager"),
+  savedKey: "pairsToCheckView",
+  defaultSort: { key: "how", dir: "asc" },
+  columns: [
+    { key: "name", label: "Google item", cls: "c-item", first: "asc", value: p => p.file_name?.toLowerCase() },
+    { key: "file", label: "File on this computer", cls: "c-file", first: "asc", value: p => p.local.path.toLowerCase() },
+    { key: "how", label: "How paired", cls: "c-how", first: "asc", value: p => p.how },
+    { key: "date", label: "Date taken", cls: "c-date", first: "desc", value: p => p.taken_utc },
+    { key: "shape", label: "Length or resolution", cls: "num hide-small c-shape", first: "desc", value: shapeValue },
+    { key: "size", label: "File size", cls: "num hide-small c-size", first: "desc", value: p => p.size },
+    { key: "unpair", label: "", cls: "c-unpair" },
+  ],
+  row: p => `
+    <tr>
+      <td>${googleLink(p)}${p.description ? `<div class="desc">${escapeHtml(p.description)}</div>` : ""}</td>
+      <td class="small">${pathLink(p.local.path)}
+        ${p.local.title ? `<div>Title: ${escapeHtml(p.local.title)}</div>` : ""}</td>
+      <td class="small">${escapeHtml(p.how)}</td>
+      <td class="small nowrap">${both(formatDay(p.taken_utc), formatDay(p.local.media_created))}</td>
+      <td class="num hide-small small nowrap">${both(shape(p), shape(p.local))}</td>
+      <td class="num hide-small small nowrap">${both(formatMB(p.size), formatMB(p.local.size))}</td>
+      <td>${p.checked ? `<div class="small ok">Approved</div>` : `<div style="margin-bottom: 4px"><a class="button"
+          href="/reports/review-pairs/one-at-a-time?item=${encodeURIComponent(p.media_key)}&path=${encodeURIComponent(p.local.path)}"
+          title="See the pictures side by side">Review</a></div>`}
+        <button data-media-key="${escapeHtml(p.media_key)}" data-path="${escapeHtml(p.local.path)}">Unpair</button></td>
+    </tr>`,
+});
+
+async function load(keepPage) {
+  try {
+    report = await api("GET", "/api/reports/review-pairs");
+  } catch (err) {
+    showMessage(err.message, true);
+    return;
+  }
+  const showChecked = document.getElementById("show-checked").checked;
+  const unchecked = report.pairs.filter(p => !p.checked);
+  const checkedCount = report.pairs.length - unchecked.length;
+  document.getElementById("summary").innerHTML =
+    `<b>${formatCount(unchecked.length)}</b> pairings in ${escapeHtml(report.account)} to review.`;
+  document.getElementById("checked-count").textContent = `(${formatCount(checkedCount)})`;
+  document.getElementById("top-actions").hidden = !report.pairs.length;
+  const shown = showChecked ? report.pairs : unchecked;
+  if (!shown.length) {
+    table.innerHTML = '<tr><td class="muted">Nothing to review.</td></tr>';
+    document.getElementById("pager").innerHTML = "";
+    return;
+  }
+  reportTable.setItems(shown, keepPage);
+}
+
+table.addEventListener("click", async e => {
+  if (await openLocalFile(e)) return;
+  const btn = e.target.closest("button[data-media-key]");
+  if (!btn) return;
+  if (!confirm("Unpair these two? The app won't pair them again.")) return;
+  btn.disabled = true;
+  try {
+    await api("POST", "/api/pairs/unpair", { media_key: btn.dataset.mediaKey, path: btn.dataset.path });
+    showMessage("Unpaired. The Google item is back in Only on Google.");
+    await load(true);
+  } catch (err) {
+    showMessage(err.message, true);
+    btn.disabled = false;
+  }
+});
+
+document.getElementById("show-checked").addEventListener("change", () => load());
+load();
+</script>
+</body>
+</html>

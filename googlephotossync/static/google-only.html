@@ -1,0 +1,165 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Only on Google - Google Photos Sync</title>
+<link rel="stylesheet" href="/static/style.css">
+<style>
+  #summary { margin: 0 0 12px; }
+  #filter { display: flex; align-items: center; gap: 6px; margin-bottom: 12px; }
+  #filter[hidden] { display: none; }
+  #report .c-item { width: 24%; } #report .c-date { width: 11%; } #report .c-shape { width: 10%; }
+  #report .c-size { width: 9%; } #report .c-match { width: 46%; }
+  .match { margin-bottom: 10px; padding-bottom: 10px; border-bottom: 1px dashed var(--border); }
+  .match:last-child { margin-bottom: 0; padding-bottom: 0; border-bottom: none; }
+  .decide { display: flex; align-items: center; gap: 6px; margin-top: 4px; font-size: 13px; }
+  .decide button { font-size: 13px; padding: 2px 8px; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>Only on Google</h1>
+    <a href="/">Back to main page</a>
+  </header>
+
+  <div class="row report-row">
+  <section>
+    <div id="message"></div>
+    <p id="summary"></p>
+    <p class="actions"><a href="/reports/review" class="button primary">Review match suggestions</a>
+      <a href="/download-missing" class="button">Download missing items</a></p>
+    <label id="filter" hidden><input type="checkbox" id="only-matches"> Only show items with a possible match</label>
+    <table id="report" class="report"></table>
+    <div id="pager" class="pager"></div>
+  </section>
+  <aside class="help">
+    <h3>Only on Google</h3>
+    <p>These photos and videos are in your Google account but weren't found in the folders on this computer.</p>
+    <p>Many will be ones that were only ever backed up from a phone.</p>
+    <p><b>Possible match</b> lists files on this computer that may be the same photo or video, with how
+      they differ. For example, a video that was trimmed or re-saved keeps its name but changes length.</p>
+    <p><b>Accept</b> a match suggestion if the file is the same photo or video. The item leaves this list
+      and goes to <a href="/reports/review-pairs">Review pairings</a> as an approved pair. To undo it there, tick <b>Show pairs you approved</b>.</p>
+    <p><b>Reject</b> it if it isn't. That file won't be suggested for the item again.</p>
+    <p>Click an item's name to open it in Google Photos. Click a file name to open the file on this
+      computer. Click a column heading to sort by it; click again to reverse.</p>
+    <p>Scan folders and sync again on the main page to bring this list up to date.</p>
+  </aside>
+  </div>
+</main>
+
+<script src="/static/common.js"></script>
+<script src="/static/report.js"></script>
+<script>
+const table = document.getElementById("report");
+const onlyMatches = document.getElementById("only-matches");
+const SAVED_KEY = "googleOnlyView";
+let report = null;
+
+onlyMatches.checked = !!JSON.parse(localStorage.getItem(SAVED_KEY) || "{}").onlyMatches;
+
+function matchList(item) {
+  if (!item.suggestions.length) return '<span class="muted">None</span>';
+  const ids = f => `data-media-key="${escapeHtml(item.media_key)}" data-path="${escapeHtml(f.path)}"`;
+  return item.suggestions.map(f => `
+    <div class="match">
+      <div class="small">${pathLink(f.path)}</div>
+      ${f.title ? `<div class="small">Title: ${escapeHtml(f.title)}</div>` : ""}
+      <div class="small"><b>${escapeHtml(f.reason)}</b>
+        <span class="muted">· ${[formatDay(f.media_created), shape(f), formatMB(f.size)].filter(Boolean).join(" · ")}</span></div>
+      <div class="decide"><span class="muted">Match suggestion:</span>
+        <button data-decide="accept" ${ids(f)} title="Same photo or video: pair them">Accept</button>
+        <button data-decide="reject" ${ids(f)} title="Not the same: stop suggesting this file">Reject</button></div>
+    </div>`).join("");
+}
+
+const reportTable = new ReportTable({
+  table,
+  pager: document.getElementById("pager"),
+  savedKey: SAVED_KEY,
+  defaultSort: { key: "date", dir: "desc" },
+  columns: [
+    { key: "name", label: "Item", cls: "c-item", first: "asc", value: i => i.file_name?.toLowerCase() },
+    { key: "date", label: "Date taken", cls: "c-date", first: "desc", value: i => i.taken_utc },
+    { key: "shape", label: "Length or resolution", cls: "num hide-small c-shape", first: "desc", value: shapeValue },
+    { key: "size", label: "File size", cls: "num hide-small c-size", first: "desc", value: i => i.size },
+    { key: "match", label: "Possible match on this computer", cls: "c-match", first: "desc",
+      value: i => i.suggestions.length || null },
+  ],
+  row: i => `
+    <tr>
+      <td>${googleLink(i)}${i.description ? `<div class="desc">${escapeHtml(i.description)}</div>` : ""}
+        ${i.suggestions.length ? `<div style="margin-top: 6px"><a class="button" href="/reports/review?item=${encodeURIComponent(i.media_key)}"
+          title="See the pictures side by side">Review</a></div>` : ""}</td>
+      <td style="white-space: nowrap">${formatDay(i.taken_utc)}</td>
+      <td class="num hide-small">${shape(i)}</td>
+      <td class="num hide-small" style="white-space: nowrap">${formatMB(i.size)}</td>
+      <td>${matchList(i)}</td>
+    </tr>`,
+});
+
+function showItems(keepPage) {
+  localStorage.setItem(SAVED_KEY, JSON.stringify({ ...JSON.parse(localStorage.getItem(SAVED_KEY) || "{}"),
+                                                   onlyMatches: onlyMatches.checked }));
+  reportTable.setItems(onlyMatches.checked ? report.items.filter(i => i.suggestions.length) : report.items, keepPage);
+}
+
+// returns how many items have a possible match
+function showSummary() {
+  const withMatch = report.items.filter(i => i.suggestions.length).length;
+  document.getElementById("summary").innerHTML = `<b>${formatCount(report.items.length)}</b> items in
+    ${escapeHtml(report.account)} aren't on this computer. ${formatCount(withMatch)} of them have a possible match here.`;
+  return withMatch;
+}
+
+async function load(keepPage) {
+  try {
+    report = await api("GET", "/api/reports/google-only");
+  } catch (err) {
+    showMessage(err.message, true);
+    return;
+  }
+  const withMatch = showSummary();
+  if (!report.items.length) {
+    table.innerHTML = '<tr><td class="muted">Everything in this Google account is on this computer.</td></tr>';
+    return;
+  }
+  document.getElementById("filter").hidden = !withMatch;
+  if (!withMatch) onlyMatches.checked = false;  // a remembered tick would hide every item
+  showItems(keepPage);
+}
+
+onlyMatches.addEventListener("change", () => showItems());
+
+table.addEventListener("click", async e => {
+  if (await openLocalFile(e)) return;
+  const btn = e.target.closest("button[data-decide]");
+  if (!btn) return;
+  for (const b of btn.parentElement.querySelectorAll("button")) b.disabled = true;
+  const pair = { media_key: btn.dataset.mediaKey, path: btn.dataset.path };
+  try {
+    // change the list already in the page, rather than reloading the whole report from the server
+    const item = report.items.find(i => i.media_key === pair.media_key);
+    if (btn.dataset.decide === "accept") {
+      await api("POST", "/api/pairs", { pairs: [pair] });
+      report.items = report.items.filter(i => i !== item);
+      showMessage("Accepted. To undo it, go to Review pairings and tick Show pairs you approved.");
+    } else {
+      await api("POST", "/api/pairs/reject", pair);
+      item.suggestions = item.suggestions.filter(f => f.path !== pair.path);
+      showMessage("Rejected. That file won't be suggested for the item again.");
+    }
+    showSummary();
+    showItems(true);
+  } catch (err) {
+    showMessage(err.message, true);
+    for (const b of btn.parentElement.querySelectorAll("button")) b.disabled = false;
+  }
+});
+
+load();
+</script>
+</body>
+</html>
