@@ -7,6 +7,8 @@ from datetime import datetime, timezone
 
 from win32com.propsys import propsys, pscon
 
+from . import other_tools
+
 VIDEO_TYPES = {".mp4", ".m4v", ".mov", ".avi", ".wmv", ".mpg", ".mpeg", ".mts", ".m2ts", ".3gp", ".mkv", ".webm"}
 PHOTO_TYPES = {".jpg", ".jpeg", ".heic", ".heif", ".png", ".gif", ".tif", ".tiff", ".bmp", ".webp", ".dng"}
 
@@ -49,6 +51,18 @@ def read_details(path: str, kind: str) -> FileDetails:
             return None
         return None if value in ("", 0) else value
 
+    details = _windows_details(get, kind)
+    del store  # Windows keeps the file locked while this is held
+    misread = other_tools.windows_misreads_title(path)
+    if (other_tools.handles(path) or kind == "video") and (misread or not (details.media_created and details.title)):
+        # a file type Windows can't read these from, or a video it couldn't (see other_tools.py)
+        other = other_tools.read(path, kind)
+        details.media_created = details.media_created or other["media_created"]
+        details.title = (other["title"] or details.title) if misread else (details.title or other["title"])
+    return details
+
+
+def _windows_details(get, kind: str) -> FileDetails:
     if kind == "video":
         duration = get(pscon.PKEY_Media_Duration)  # in units of 100 nanoseconds
         return FileDetails(

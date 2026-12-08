@@ -219,12 +219,24 @@ CREATE TABLE IF NOT EXISTS delta_tokens (
 );
 """
 
+_tables_ready = False  # SCHEMA and _update_old_tables have run since the app started
+
+
 def connect() -> sqlite3.Connection:
+    """Bringing the tables up to date writes to the database, so it's done once, by the first
+    connection, not each time: a write waits for every read in other threads to finish."""
+    global _tables_ready
     ensure_data_dir()
-    conn = sqlite3.connect(DB_FILE)
+    conn = sqlite3.connect(DB_FILE, timeout=30)  # wait up to 30 s for another thread's write
     conn.row_factory = sqlite3.Row
-    conn.executescript(SCHEMA)
-    _update_old_tables(conn)
+    if not _tables_ready:
+        try:
+            conn.executescript(SCHEMA)
+            _update_old_tables(conn)
+        except BaseException:
+            conn.close()  # an unfinished write left open would block the database for everyone
+            raise
+        _tables_ready = True
     return conn
 
 

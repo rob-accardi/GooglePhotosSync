@@ -1,0 +1,174 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Duplicate files - Google Photos Sync</title>
+<link rel="stylesheet" href="/static/style.css">
+<style>
+  #report .c-files { width: 38%; } #report .c-why { width: 16%; } #report .c-title { width: 18%; } #report .c-date { width: 12%; }
+  /* one line per file, so the columns stay lined up; the whole title shows on hover */
+  .file.title { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #report .c-shape { width: 8%; } #report .c-size { width: 8%; }
+  .choices { display: flex; flex-wrap: wrap; gap: 6px 18px; margin: 0 0 12px; }
+  .choices label { white-space: nowrap; }
+  .file { margin-bottom: 4px; min-height: 22px; line-height: 22px; }  /* same height in every column, so each file lines up across */
+  td.nowrap { white-space: nowrap; }
+  .gp-link { display: inline-block; width: 18px; height: 18px; vertical-align: -4px; margin-right: 6px; color: var(--muted); }
+  .gp-link:hover { color: var(--accent); }
+  .gp-summary { margin-top: 6px; color: var(--muted); }
+  .file.deleted { color: var(--muted); text-decoration: line-through; }
+  .file.deleted .gp-link, .file.deleted .muted { text-decoration: none; }
+  button.delete { font-size: 12px; padding: 0 6px; margin-left: 6px; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>Duplicate files</h1>
+    <a href="/">Back to main page</a>
+  </header>
+
+  <div class="row report-row">
+  <section>
+    <div id="message"></div>
+    <p class="choices" id="reasons"></p>
+    <p id="summary"></p>
+    <table id="report" class="report"></table>
+    <div id="pager" class="pager"></div>
+  </section>
+  <aside class="help">
+    <h3>Duplicate files</h3>
+    <p>Each row is a group of files on this computer that may be the same photo or video.</p>
+    <p><b>Exact copies</b> are the same file, byte for byte.</p>
+    <p><b>Same name and length or date</b>: the same file name in different folders, with the same video
+      length or the same photo date taken.</p>
+    <p><b>Copy-style names and same date taken</b>: names like "IMG_1234 (1).jpg", "IMG_1234 - Copy.jpg" or
+      "IMG_1234-edited.jpg", taken at the same second.</p>
+    <p>Only exact copies are shown at first. Tick the other kinds to see possible copies that aren't identical.
+      Click a file name to open it.</p>
+    <p>The Google Photos icon next to a file means it's paired with an item there; click it to open that item in a new tab.
+      Under <b>Why</b>, each group says whether its files are paired with the same Google item or different ones.</p>
+    <p><b>Delete</b> moves a file to the Recycle Bin. It stays on this page, crossed out, until you reload,
+      so you can still open its Google Photos item.</p>
+  </aside>
+  </div>
+</main>
+
+<script src="/static/common.js"></script>
+<script src="/static/report.js"></script>
+<script>
+const table = document.getElementById("report");
+let data = null;
+
+const reportTable = new ReportTable({
+  table,
+  pager: document.getElementById("pager"),
+  savedKey: "localDuplicatesView",
+  defaultSort: { key: "size", dir: "desc" },
+  columns: [
+    { key: "files", label: "Files", cls: "c-files", first: "asc", value: g => g.files[0].path.toLowerCase() },
+    { key: "why", label: "Why", cls: "c-why", first: "asc", value: g => g.reasons.join() },
+    { key: "title", label: "Title", cls: "c-title", first: "asc", value: g => (g.files.find(f => f.title) || {}).title?.toLowerCase() || "￿" },
+    { key: "date", label: "Date taken", cls: "c-date", first: "desc", value: g => g.files[0].media_created },
+    { key: "shape", label: "Length or resolution", cls: "num hide-small c-shape", first: "desc", value: g => shapeValue(g.files[0]) },
+    { key: "size", label: "Size", cls: "num c-size", first: "desc", value: g => Math.max(...g.files.map(f => f.size || 0)) },
+  ],
+  row: g => `
+    <tr>
+      <td class="small">${g.files.map(f => `<div class="file${f.deleted ? " deleted" : ""}">${onGoogle(f)}
+          ${f.deleted ? `${escapeHtml(f.path)} <span class="muted">· moved to the Recycle Bin</span>`
+            : `${pathLink(f.path)} <button class="delete" data-path="${escapeHtml(f.path)}" title="Move this file to the Recycle Bin">Delete</button>`}</div>`).join("")}</td>
+      <td class="small">${g.reasons.map(r => escapeHtml(data.reasons[r])).join("<br>")}${googleSummary(g)}</td>
+      <td class="small">${g.files.map(f => f.title
+          ? `<div class="file title" title="${escapeHtml(f.title)}">${escapeHtml(f.title)}</div>`
+          : '<div class="file muted">none</div>').join("")}</td>
+      <td class="small nowrap">${g.files.map(f => `<div class="file">${formatDay(f.media_created) || '<span class="muted">none</span>'}</div>`).join("")}</td>
+      <td class="num hide-small small nowrap">${g.files.map(f => `<div class="file">${shape(f)}</div>`).join("")}</td>
+      <td class="num small nowrap">${g.files.map(f => `<div class="file">${formatMB(f.size)}</div>`).join("")}</td>
+    </tr>`,
+});
+
+// Google Photos' pinwheel with an arrow in the corner: opens the paired item in a new tab
+const GP_ICON = `<svg width="18" height="18" viewBox="0 0 18 18" aria-hidden="true">
+  <path d="M7 7 L7 1 A3 3 0 0 1 7 7Z" fill="#ea4335"/><path d="M7 7 L13 7 A3 3 0 0 1 7 7Z" fill="#4285f4"/>
+  <path d="M7 7 L7 13 A3 3 0 0 1 7 7Z" fill="#34a853"/><path d="M7 7 L1 7 A3 3 0 0 1 7 7Z" fill="#fbbc04"/>
+  <path d="M11 17 L17 11 M13 11 L17 11 L17 15" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>`;
+
+// an icon linking to the paired Google Photos item, or a blank space the same size if there's none
+function onGoogle(f) {
+  return f.google_key
+    ? `<a class="gp-link" href="https://photos.google.com/photo/${encodeURIComponent(f.google_key)}" target="_blank" rel="noopener"
+         title="Open the paired item in Google Photos (new tab)">${GP_ICON}</a>`
+    : '<span class="gp-link none" title="Not paired with anything in Google Photos"></span>';
+}
+
+// whether the group's files are paired with the same Google Photos item or different ones
+function googleSummary(g) {
+  const keys = new Set(g.files.map(f => f.google_key).filter(Boolean));
+  const unpaired = g.files.filter(f => !f.google_key).length;
+  const parts = [];
+  if (keys.size === 1) parts.push(g.files.length - unpaired > 1 ? "Same Google item" : "1 on Google Photos");
+  if (keys.size > 1) parts.push(`<b class="bad">${keys.size} different Google items</b>`);
+  if (unpaired) parts.push(`${unpaired} not on Google Photos`);
+  return `<div class="gp-summary">${parts.join("<br>")}</div>`;
+}
+
+function chosenReasons() {
+  return [...document.querySelectorAll("input[data-reason]")].filter(b => b.checked).map(b => b.dataset.reason);
+}
+
+function render() {
+  const chosen = chosenReasons();
+  const shown = data.groups.filter(g => g.reasons.some(r => chosen.includes(r)));
+  const files = shown.reduce((n, g) => n + g.files.length, 0);
+  const extra = shown.reduce((n, g) => n + g.extra_size, 0);
+  document.getElementById("summary").innerHTML = `<b>${formatCount(shown.length)}</b> groups, ${formatCount(files)} files,
+    ${(extra / 1e9).toFixed(1)} GB extra space.`;
+  if (!shown.length) {
+    table.innerHTML = '<tr><td class="muted">No duplicates found.</td></tr>';
+    document.getElementById("pager").innerHTML = "";
+    return;
+  }
+  reportTable.setItems(shown);
+}
+
+async function load() {
+  showMessage("Looking for duplicates...");
+  try {
+    data = await api("GET", "/api/reports/local-duplicates");
+  } catch (err) {
+    showMessage(err.message, true);
+    return;
+  }
+  showMessage("");
+  const counts = Object.fromEntries(Object.keys(data.reasons).map(r => [r, data.groups.filter(g => g.reasons.includes(r)).length]));
+  document.getElementById("reasons").innerHTML = "<b>Show:</b>" + Object.entries(data.reasons).map(([r, label]) =>
+    `<label><input type="checkbox" data-reason="${r}" ${r === "exact" ? "checked" : ""}> ${escapeHtml(label)} (${formatCount(counts[r])})</label>`).join("");
+  document.querySelectorAll("input[data-reason]").forEach(b => b.addEventListener("change", render));
+  render();
+}
+
+table.addEventListener("click", async e => {
+  if (await openLocalFile(e)) return;
+  const btn = e.target.closest("button.delete");
+  if (!btn) return;
+  if (!confirm(`Move this file to the Recycle Bin?
+
+${btn.dataset.path}`)) return;
+  btn.disabled = true;
+  try {
+    await api("POST", "/api/local-files/delete", { path: btn.dataset.path });
+    // keep it on the page, marked, so its Google Photos link can still be used
+    for (const g of data.groups) for (const f of g.files) if (f.path === btn.dataset.path) f.deleted = true;
+    reportTable.render();
+    showMessage("Moved to the Recycle Bin.");
+  } catch (err) {
+    showMessage(err.message, true);
+    btn.disabled = false;
+  }
+});
+load();
+</script>
+</body>
+</html>

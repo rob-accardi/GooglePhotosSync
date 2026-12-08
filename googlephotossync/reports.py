@@ -20,7 +20,7 @@ from datetime import datetime
 from pathlib import PurePath
 
 from . import db
-from .matching import NAME_MATCH_DATE_SECONDS, _seconds_apart
+from .matching import NAME_MATCH_DATE_SECONDS, NAME_MATCH_LENGTH_MS, _seconds_apart
 
 MAX_SUGGESTIONS = 5
 
@@ -165,3 +165,88 @@ def _base_name(name: str) -> str:
     while (shorter := _NAME_ENDINGS.sub("", stem)) != stem:
         stem = shorter
     return stem.strip()
+
+
+# Kinds of local duplicates, strongest first
+DUPLICATE_REASONS = {
+    "exact": "Exact copies",
+    "name": "Same name and length or date taken",
+    "copy_name": "Copy-style names and same date taken",
+}
+
+
+def local_duplicates(computer: str) -> dict:
+    """Groups of files on this computer that may be the same photo or video, each for one reason that
+    holds for every file in it:
+
+    - exact: exact copies (same fingerprint);
+    - name: the same name, with the same length (videos) or date taken (photos);
+    - copy_name: the same name once copy endings are removed ("IMG_1 (1).jpg"), and the same date taken.
+
+    Files with different names and the same date aren't grouped: many events have one made-up time for
+    every photo (e.g. scans), so that found mostly different photos.
+
+    Files linked through a chain of the same reason form one group. A file can be in a group for each
+    reason. For the last three, a group made only of exact copies is left out, since it's listed already."""
+    with closing(db.connect()) as conn:
+        files = [dict(r) for r in conn.execute("""
+            SELECT path, name, kind, size, media_created, duration_ms, width, height, sha1, modified, title
+            FROM local_files WHERE computer = ?""", (computer,))]
+        # the Google item each file is paired with, if any (any account)
+        paired = {r["path"]: r["media_key"] for r in conn.execute(
+            "SELECT path, media_key FROM matches WHERE computer = ? ORDER BY account", (computer,))}
+    for f in files:
+        f["google_key"] = paired.get(f["path"])
+
+    tests = {
+        "exact": lambda a, b: True,
+        "name": lambda a, b: a["sha1"] != b["sha1"] and _same_length_or_date(a, b),
+        # phones reuse names, so a copy-style name ("IMG_1 (2).jpg") also needs the same date taken
+        "copy_name": lambda a, b: (a["name"].lower() != b["name"].lower() and a["sha1"] != b["sha1"]
+                                   and _seconds_apart(a["media_created"], b["media_created"]) <= NAME_MATCH_DATE_SECONDS),
+    }
+    buckets: dict[tuple, list[int]] = {}
+    for i, f in enumerate(files):
+        if f["sha1"]:
+            buckets.setdefault(("exact", f["sha1"]), []).append(i)
+        buckets.setdefault(("name", f["kind"], f["name"].lower()), []).append(i)
+        buckets.setdefault(("copy_name", f["kind"], _base_name(f["name"]), PurePath(f["name"]).suffix.lower()),
+                           []).append(i)
+
+    result = []
+    for reason, same in tests.items():
+        parent: dict[int, int] = {}
+
+        def root(i: int) -> int:
+            while parent.setdefault(i, i) != i:
+                parent[i] = parent[parent[i]]
+                i = parent[i]
+            return i
+
+        for key, bucket in buckets.items():
+            if key[0] != reason or len(bucket) < 2:
+                continue
+            for x in range(len(bucket)):
+                for y in range(x + 1, len(bucket)):
+                    if same(files[bucket[x]], files[bucket[y]]):
+                        parent[root(bucket[x])] = root(bucket[y])
+        groups: dict[int, list[int]] = {}
+        for i in parent:
+            groups.setdefault(root(i), []).append(i)
+        for members in groups.values():
+            if len(members) < 2:
+                continue
+            group = sorted((files[i] for i in members), key=lambda f: f["path"].lower())
+            sizes = sorted(f["size"] or 0 for f in group)
+            result.append({"files": [{k: v for k, v in f.items() if k != "sha1"} for f in group],
+                           "reasons": [reason],
+                           "extra_size": sum(sizes[:-1])})  # space freed by keeping only the largest
+    return {"computer": computer, "reasons": DUPLICATE_REASONS, "groups": result}
+
+
+def _same_length_or_date(a: dict, b: dict) -> bool:
+    if a["kind"] == "video":
+        return (a["duration_ms"] is not None and b["duration_ms"] is not None
+                and abs(a["duration_ms"] - b["duration_ms"]) <= NAME_MATCH_LENGTH_MS)
+    # phones and cameras reuse names, and all their photos share a resolution, so photos need the same date
+    return _seconds_apart(a["media_created"], b["media_created"]) <= NAME_MATCH_DATE_SECONDS

@@ -34,6 +34,9 @@ def start() -> None:
     global _running
     if not folders.list_folders():
         raise ValueError("Add a folder first.")
+    from .. import copy_details  # here, since copy_details uses this module
+    if copy_details.is_running():
+        raise RuntimeError("Wait for the details to finish copying to files first.")
     with _lock:
         if _running:
             raise RuntimeError("A scan is already running.")
@@ -120,9 +123,9 @@ def _scan(conn, scan_id: int, computer: str, user: str) -> str:
         old = saved.get(path)
         unchanged = old and old[0] == info.st_size and old[1] == modified
         if not (unchanged and old[2]):
-            row.update(_details(path, kind))
+            row.update(read_file_details(path, kind))
         if not (unchanged and old[3]):
-            row["sha1"] = _fingerprint(path)
+            row["sha1"] = fingerprint(path)
         if not (unchanged and old[2] and old[3]):
             _progress["details_read"] += 1
         batch.append(row)
@@ -144,7 +147,7 @@ def _scan(conn, scan_id: int, computer: str, user: str) -> str:
     return "done"
 
 
-def _details(path: str, kind: str) -> dict:
+def read_file_details(path: str, kind: str) -> dict:
     try:
         details = read_details(path, kind)
     except Exception as e:
@@ -152,7 +155,7 @@ def _details(path: str, kind: str) -> dict:
     return {**vars(details), "details_read": _now(), "details_error": None}
 
 
-def _fingerprint(path: str) -> str | None:
+def fingerprint(path: str) -> str | None:
     """SHA-1 of the whole file, as hex; None if it can't be read."""
     h = hashlib.sha1()
     try:

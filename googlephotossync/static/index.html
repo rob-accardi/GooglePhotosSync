@@ -289,7 +289,8 @@ function totalsTable(t) {
     </table>
     ${scanIsRunning ? `<p class="muted">Count of items not on this computer will be shown after the local folder scan finishes.</p>`
       : (t.items > t.on_computer ? `<p><a href="/reports/google-only">${formatCount(t.items - t.on_computer)} items aren't on this computer</a></p>` : "")
-        + (t.to_check ? `<p><a href="/reports/review-pairs">${formatCount(t.to_check)} pairings to review</a></p>` : "")}`;
+        + (t.to_check ? `<p><a href="/reports/review-pairs">${formatCount(t.to_check)} pairings to review</a></p>` : "")
+        + (t.on_computer ? `<p><a href="/copy-details">Copy dates and descriptions to files</a></p>` : "")}`;
 }
 
 async function refreshScrape() {
@@ -421,7 +422,8 @@ function scanTotals(t) {
         <th class="num">On Google</th><th class="num">Unreadable</th></tr></thead>
       <tbody><tr><td class="num">${formatCount(t.photos)}</td><td class="num">${formatCount(t.videos)}</td>
         <td class="num">${formatSize(t.size)}</td><td class="num">${formatCount(t.on_google)}</td><td class="num">${formatCount(t.unreadable)}</td></tr></tbody>
-    </table>`;
+    </table>
+    ${scanIsRunning ? "" : `<p><a href="/reports/local-duplicates">Find duplicate files on this computer</a></p>`}`;
 }
 
 // files whose details Windows couldn't read, with why

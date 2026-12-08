@@ -1,6 +1,7 @@
 """Web server: serves the page and handles its button clicks."""
 
 import os
+from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 
@@ -8,10 +9,11 @@ from fastapi import Body, Depends, FastAPI, HTTPException
 from fastapi.responses import FileResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from . import db, reports
+from . import copy_details, db, reports
 from .google import pictures, profiles, scrape
 from .local import folders, scan as local_scan
 from .local.computer import computer_id, computer_name
+from .local.recycle import recycle
 from .local.thumbnail import thumbnail
 from .settings import load_settings, save_settings
 
@@ -150,6 +152,17 @@ def pairs_to_check_report():
     return reports.pairs_to_check(_selected_account(), computer_id())
 
 
+@app.get("/reports/local-duplicates")
+def local_duplicates_page():
+    """Report: files on this computer that may be the same photo or video."""
+    return FileResponse(STATIC_DIR / "local-duplicates.html")
+
+
+@app.get("/api/reports/local-duplicates")
+def local_duplicates_report():
+    return reports.local_duplicates(computer_id())
+
+
 @app.get("/download-missing")
 def download_missing_page():
     """Puts the items missing from this computer in an album, to download as a zip."""
@@ -193,6 +206,33 @@ def make_download_album(empty_old: bool = Body(False), carry_on: bool = Body(Fal
         _run(scrape.start_continue_albums, plan)
     else:
         _run(scrape.start_make_album, f"Missing from {computer_name()}", items, empty_old)
+
+
+@app.get("/copy-details")
+def copy_details_page():
+    """Copies dates and descriptions from Google items to their paired files (section 5)."""
+    return FileResponse(STATIC_DIR / "copy-details.html")
+
+
+@app.get("/api/copy-details")
+def copy_details_plan():
+    return {**copy_details.plan(_selected_account(), computer_id()), **copy_details.status(),
+            "folders": [f["path"] for f in folders.list_folders()]}
+
+
+@app.get("/api/copy-details/status")
+def copy_details_status():
+    return copy_details.status()
+
+
+@app.post("/api/copy-details")
+def start_copy_details(fields: list[str] = Body(), paths: list[str] = Body()):
+    _run(copy_details.start, _selected_account(), fields, paths)
+
+
+@app.post("/api/copy-details/stop")
+def stop_copy_details():
+    copy_details.stop()
 
 
 @app.post("/api/pairs")
@@ -272,6 +312,20 @@ def open_local_file(path: str = Body(embed=True)):
     if not os.path.exists(path):
         raise HTTPException(404, "That file isn't there any more. Scan folders to update the list.")
     os.startfile(path)
+
+
+@app.post("/api/local-files/delete")
+def delete_local_file(path: str = Body(embed=True)):
+    """Moves a scanned file to the Recycle Bin and forgets it (and its pairing)."""
+    if not db.is_local_file(computer_id(), path):
+        raise HTTPException(404, "That file isn't in the scanned folders.")
+    if os.path.exists(path):
+        try:
+            recycle(path)
+        except OSError as e:
+            raise HTTPException(400, f"The file couldn't be deleted: {e}")
+    with closing(db.connect()) as conn:
+        db.remove_local_files(conn, computer_id(), [path])
 
 
 @app.get("/api/folders")

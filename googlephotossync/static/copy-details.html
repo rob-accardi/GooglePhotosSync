@@ -1,0 +1,255 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Copy details to files - Google Photos Sync</title>
+<link rel="stylesheet" href="/static/style.css">
+<style>
+  #report .c-file { width: 32%; } #report .c-item { width: 16%; } #report .c-detail { width: 12%; }
+  #report .c-now { width: 20%; } #report .c-new { width: 20%; }
+  .choices { display: flex; flex-wrap: wrap; gap: 6px 18px; margin: 0 0 12px; }
+  .choices label { white-space: nowrap; }
+  .change { margin-bottom: 2px; }
+  .change .label { color: var(--muted); }
+  .arrow-to { color: var(--muted); padding: 0 4px; }
+  #running[hidden], #controls[hidden] { display: none; }
+  /* same as the main page's progress line */
+  #running { display: flex; align-items: center; gap: 10px; margin: 12px 0; flex-wrap: wrap; }
+  #running-timer { font-variant-numeric: tabular-nums; color: var(--muted); }
+  .spinner { width: 14px; height: 14px; border: 2px solid var(--border); border-top-color: var(--accent);
+             border-radius: 50%; animation: spin .8s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  button.danger { background: var(--bad); border-color: var(--bad); color: #fff;
+                  display: inline-flex; align-items: center; gap: 6px; }
+  #failed { margin-top: 8px; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>Copy details to files</h1>
+    <a href="/">Back to main page</a>
+  </header>
+
+  <div class="row report-row">
+  <section>
+    <div id="message"></div>
+    <div id="last"></div>
+    <div id="running" hidden>
+      <span class="spinner"></span>
+      <button class="danger" id="stop">
+        <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><rect width="10" height="10" rx="1.5" fill="currentColor"/></svg>
+        Stop
+      </button>
+      <span id="running-timer"></span>
+      <span id="running-text"></span>
+    </div>
+    <div id="controls" hidden>
+      <p class="choices"><b>Copy:</b>
+        <label><input type="checkbox" data-field="date" checked> Date taken / Media created</label>
+        <label><input type="checkbox" data-field="description" checked> Description (saved as the file's Title)</label></p>
+      <p class="choices"><label><input type="checkbox" data-field="modified" checked> Also set each file's date modified to its date taken</label></p>
+      <p class="choices"><label>Files in: <select id="folder"></select></label>
+        <label id="unreviewed-label"><input type="checkbox" id="unreviewed"> Include pairings you haven't reviewed
+          (<span id="unreviewed-count"></span>)</label></p>
+      <p class="actions"><button id="copy" class="primary"></button></p>
+    </div>
+    <p id="summary"></p>
+    <table id="report" class="report"></table>
+    <div id="pager" class="pager"></div>
+  </section>
+  <aside class="help">
+    <h3>Copy details to files</h3>
+    <p>This copies the date and description from Google Photos into the matching files on this computer.</p>
+    <p>The list shows each file whose details differ from Google's, and what each detail will change to.
+      Tick the details you want copied. A detail Google doesn't have is never copied.</p>
+    <p><b>Date taken / Media created</b> is the date Windows shows for the photo or video. A photo gets the
+      time where it was taken.</p>
+    <p><b>Description</b> is saved as the file's Title.</p>
+    <p><b>Also set each file's date modified to its date taken</b> changes the date File Explorer shows for
+      every file, so files sort by when they were taken.</p>
+    <p>Files are only changed when they're exact copies of the Google item or you approved the pairing in
+      <a href="/reports/review-pairs">Review pairings</a>. Tick <b>Include pairings you haven't reviewed</b> to
+      change those files too.</p>
+    <p>Click a file name to open the file.</p>
+  </aside>
+  </div>
+</main>
+
+<script src="/static/common.js"></script>
+<script src="/static/report.js"></script>
+<script>
+const table = document.getElementById("report");
+const copyBtn = document.getElementById("copy");
+const folderSelect = document.getElementById("folder");
+const unreviewedBox = document.getElementById("unreviewed");
+let data = null;
+let shown = [];
+let statusTimer = null;
+
+const LABELS = {
+  date: f => f.kind === "photo" ? "Date taken" : "Media created",
+  description: () => "Title",
+  modified: () => "Date modified",
+};
+
+function chosenFields() {
+  return [...document.querySelectorAll("input[data-field]")].filter(b => b.checked).map(b => b.dataset.field);
+}
+
+// e.g. "Jul 4, 2011, 2:30 PM"; clock times come without a time zone, so they show as they are
+function formatClock(iso) {
+  return iso ? escapeHtml(new Date(iso).toLocaleString(undefined,
+    { month: "short", day: "numeric", year: "numeric", hour: "numeric", minute: "2-digit" })) : "";
+}
+
+function showValue(field, value) {
+  if (!value) return '<span class="muted">none</span>';
+  return field === "description" ? escapeHtml(value) : formatClock(value);
+}
+
+const reportTable = new ReportTable({
+  table,
+  pager: document.getElementById("pager"),
+  savedKey: "copyDetailsView",
+  defaultSort: { key: "file", dir: "asc" },
+  columns: [
+    { key: "file", label: "File on this computer", cls: "c-file", first: "asc", value: f => f.path.toLowerCase() },
+    { key: "name", label: "Google item", cls: "c-item", first: "asc", value: f => f.file_name?.toLowerCase() },
+    { key: "detail", label: "Detail", cls: "c-detail" },
+    { key: "now", label: "In the file now", cls: "c-now" },
+    { key: "new", label: "Will be (from Google Photos)", cls: "c-new" },
+  ],
+  row: f => {
+    const keys = chosenFields().filter(k => f.changes[k]);
+    const cells = value => keys.map(k => `<div class="change">${value(k)}</div>`).join("");
+    return `
+    <tr>
+      <td class="small">${pathLink(f.path)}${f.reviewed ? "" : '<div class="muted">Pairing not reviewed</div>'}</td>
+      <td class="small">${googleLink(f)}</td>
+      <td class="small">${cells(k => `<span class="label">${LABELS[k](f)}</span>`)}</td>
+      <td class="small">${cells(k => showValue(k, f.changes[k].now))}</td>
+      <td class="small">${cells(k => showValue(k, f.changes[k].google))}</td>
+    </tr>`;
+  },
+});
+
+function render(keepPage) {
+  const fields = chosenFields();
+  const folder = folderSelect.value;
+  const inFolder = data.files.filter(f => !folder || f.path.toLowerCase().startsWith(folder.toLowerCase() + "\\"));
+  const unreviewed = inFolder.filter(f => !f.reviewed && fields.some(k => f.changes[k]));
+  document.getElementById("unreviewed-count").textContent = formatCount(unreviewed.length);
+  document.getElementById("unreviewed-label").hidden = !unreviewed.length;
+  shown = inFolder.filter(f => (f.reviewed || unreviewedBox.checked) && fields.some(k => f.changes[k]));
+  copyBtn.textContent = `Copy to ${formatCount(shown.length)} ${shown.length === 1 ? "file" : "files"}`;
+  copyBtn.disabled = !shown.length || data.running;
+  document.getElementById("summary").innerHTML = data.more_than_one
+    ? `<span class="muted">${formatCount(data.more_than_one)} files are left out because each is paired with more
+       than one Google item.</span>` : "";
+  if (!shown.length) {
+    table.innerHTML = `<tr><td class="muted">${fields.length ? "No files need these details changed." : "Choose a detail to copy."}</td></tr>`;
+    document.getElementById("pager").innerHTML = "";
+    return;
+  }
+  reportTable.setItems(shown, keepPage);
+}
+
+function showLast(last) {
+  const div = document.getElementById("last");
+  if (!last) { div.innerHTML = ""; return; }
+  const what = { done: "Finished", stopped: "Stopped", failed: "Failed" }[last.status];
+  const failed = last.failed_count ? `
+    <details id="failed"><summary class="bad">${formatCount(last.failed_count)} problems</summary>
+      <table class="small">${last.failed.map(f => `<tr><td>${escapeHtml(f.path)}</td><td>${escapeHtml(f.error)}</td></tr>`).join("")}</table>
+    </details>` : "";
+  div.innerHTML = `<p>Last copy: ${what} ${formatTime(last.finished)}. Changed ${formatCount(last.changed)}
+    ${last.changed === 1 ? "file" : "files"}.</p>${failed}`;
+}
+
+async function load(keepPage) {
+  try {
+    data = await api("GET", "/api/copy-details");
+  } catch (err) {
+    showMessage(err.message, true);
+    return;
+  }
+  const chosen = folderSelect.value;
+  folderSelect.innerHTML = `<option value="">All folders</option>` +
+    data.folders.map(f => `<option value="${escapeHtml(f)}">${escapeHtml(f)}</option>`).join("");
+  if (data.folders.includes(chosen)) folderSelect.value = chosen;
+  document.getElementById("controls").hidden = false;
+  showLast(data.last);
+  showRunning(data);
+  render(keepPage);
+}
+
+function showRunning(s) {
+  document.getElementById("running").hidden = !s.running;
+  document.getElementById("stop").disabled = s.stopping;
+  runStarted = s.running ? s.progress?.started : null;
+  if (s.running) {
+    const p = s.progress;
+    document.getElementById("running-timer").textContent = runStarted ? formatElapsed(runStarted) : "";
+    document.getElementById("running-text").textContent = s.stopping ? "Stopping..."
+      : `${formatCount(p.done)} of ${formatCount(p.total)} files (${p.total ? Math.min(99, Math.floor(100 * p.done / p.total)) : 0}%)`;
+  }
+}
+
+let runStarted = null;
+setInterval(() => { if (runStarted) document.getElementById("running-timer").textContent = formatElapsed(runStarted); }, 1000);
+
+// time from `startIso` until now, as e.g. "3 min 53 s" (as on the main page)
+function formatElapsed(startIso) {
+  const seconds = Math.round((new Date() - new Date(startIso)) / 1000);
+  const h = Math.floor(seconds / 3600), m = Math.floor(seconds % 3600 / 60), s = seconds % 60;
+  return [h && `${h} h`, (h || m) && `${m} min`, `${s} s`].filter(Boolean).join(" ");
+}
+
+async function poll() {
+  clearTimeout(statusTimer);
+  let s;
+  try {
+    s = await api("GET", "/api/copy-details/status");
+  } catch (err) {
+    showMessage(err.message, true);
+    return;
+  }
+  showRunning(s);
+  if (s.running) statusTimer = setTimeout(poll, 1000);
+  else await load(true);
+}
+
+copyBtn.addEventListener("click", async () => {
+  const fields = chosenFields();
+  const names = fields.filter(k => k !== "modified").map(k => ({ date: "the date taken", description: "the description" })[k]);
+  const what = (names.length ? `Copy ${names.join(" and ")} from Google Photos into` : "Change")
+    + ` ${formatCount(shown.length)} files on this computer`
+    + (fields.includes("modified") ? `${names.length ? ", and set" : ", setting"} each file's date modified to its date taken?` : "?");
+  if (!confirm(what)) return;
+  copyBtn.disabled = true;
+  try {
+    await api("POST", "/api/copy-details", { fields, paths: shown.map(f => f.path) });
+    showMessage("");
+    data.running = true;
+    poll();
+  } catch (err) {
+    showMessage(err.message, true);
+    copyBtn.disabled = false;
+  }
+});
+
+document.getElementById("stop").addEventListener("click", async () => {
+  await api("POST", "/api/copy-details/stop").catch(err => showMessage(err.message, true));
+  poll();
+});
+
+table.addEventListener("click", e => openLocalFile(e));
+for (const el of [...document.querySelectorAll("input[data-field]"), folderSelect, unreviewedBox]) {
+  el.addEventListener("change", () => render());
+}
+load().then(() => { if (data?.running) poll(); });
+</script>
+</body>
+</html>
