@@ -1,6 +1,6 @@
 """The folders on this computer to scan for photos and videos.
 
-Kept in data/settings.json, which belongs to this computer, so each computer has its own list.
+Kept in settings.json in the data folder, which belongs to this computer, so each computer has its own list.
 Folders are picked with the Windows folder picker, which the server opens on this computer's screen.
 """
 

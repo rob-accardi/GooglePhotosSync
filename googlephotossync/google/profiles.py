@@ -1,6 +1,6 @@
 """Chrome profiles used to reach Google Photos.
 
-Each profile is its own Chrome user-data folder under data/browser-profiles, with its
+Each profile is its own Chrome user-data folder under browser-profiles in the data folder, with its
 own Google login. They are separate from the user's normal Chrome profiles, which
 Chrome does not allow automation tools to control.
 

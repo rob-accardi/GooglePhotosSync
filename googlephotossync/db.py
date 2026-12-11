@@ -1,4 +1,4 @@
-"""The SQLite database (data/library.db) holding everything scraped."""
+"""The SQLite database (library.db in the data folder; see settings.DATA_DIR) holding everything scraped."""
 
 import json
 import sqlite3
